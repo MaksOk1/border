@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
 
-# Стандартний ключ SSH та шлях до файлу із записами
+# Default SSH key and path to the entries file
 DEFAULT_KEY="/home/hopper/.ssh/id_ed25519"
 DATA_DIR="/var/ssh-menu"
 DATA_FILE="${DATA_DIR}/hosts.csv"
 
-# --- Перевірка директорії та автостворення hosts.csv ---
+# (1) Directory check and auto-creation of hosts.csv
 init_data_file() {
     if [[ ! -d "$DATA_DIR" ]]; then
         if ! mkdir -p "$DATA_DIR" 2>/dev/null; then
-            echo "Помилка: директорія ${DATA_DIR} не існує і немає прав на її створення."
-            echo "Виконайте один раз:"
+            echo "Error: directory ${DATA_DIR} does not exist and there are no permissions to create it."
+            echo "Run once:"
             echo "  sudo mkdir -p ${DATA_DIR} && sudo chown \$USER:\$USER ${DATA_DIR}"
             exit 1
         fi
     fi
 
     if [[ ! -w "$DATA_DIR" ]]; then
-        echo "Помилка: немає прав на запис у ${DATA_DIR}."
-        echo "Виконайте: sudo chown \$USER:\$USER ${DATA_DIR}"
+        echo "Error: no write permissions for ${DATA_DIR}."
+        echo "Run: sudo chown \$USER:\$USER ${DATA_DIR}"
         exit 1
     fi
 
@@ -27,11 +27,12 @@ init_data_file() {
 # site,name,target,key(optional)
 EOF
     elif [[ ! -w "$DATA_FILE" ]]; then
-        echo "Помилка: немає прав на запис у ${DATA_FILE}."
-        echo "Виконайте: sudo chown \$USER:\$USER ${DATA_FILE}"
+        echo "Error: no write permissions for ${DATA_FILE}."
+        echo "Run: sudo chown \$USER:\$USER ${DATA_FILE}"
         exit 1
     fi
 }
+# (/1)
 
 cleanup() {
     tput cnorm
@@ -47,7 +48,7 @@ trim() {
     printf '%s' "$s"
 }
 
-# --- Копіювання публічного SSH-ключа на віддалений хост ---
+# (2) Copying public SSH key to remote host
 copy_ssh_key() {
     local key_path="$1"
     local target="$2"
@@ -58,25 +59,26 @@ copy_ssh_key() {
     fi
 
     if [[ ! -f "$pub_key" ]]; then
-        echo "Помилка: публічний ключ не знайдено (${pub_key})."
-        read -rp "Натисніть Enter, щоб продовжити..." _
+        echo "Error: public key not found (${pub_key})."
+        read -rp "Press Enter to continue..." _
         return 1
     fi
 
     echo
-    echo "Копіювання ключа ${pub_key} -> ${target}..."
+    echo "Copying key ${pub_key} -> ${target}..."
     if ssh-copy-id -i "$pub_key" "$target"; then
-        echo "Ключ успішно додано на ${target}."
+        echo "Key successfully added to ${target}."
         sleep 1
         return 0
     else
-        echo "Помилка ssh-copy-id (перевірте пароль, доступність хоста або PasswordAuthentication)."
-        read -rp "Натисніть Enter, щоб продовжити..." _
+        echo "ssh-copy-id error (check password, host reachability, or PasswordAuthentication)."
+        read -rp "Press Enter to continue..." _
         return 1
     fi
 }
+# (/2)
 
-# --- Зчитування унікальних Sites та кількості хостів ---
+# (3) Reading unique Sites and host count
 load_sites() {
     sites=()
     site_counts=()
@@ -115,8 +117,9 @@ load_sites() {
         fi
     done < "$DATA_FILE"
 }
+# (/3)
 
-# --- Зчитування записів для вибраного Site ---
+# (4) Reading entries for the selected Site
 load_entries_for_site() {
     local target_site="$1"
     entry_names=()
@@ -141,57 +144,59 @@ load_entries_for_site() {
         fi
     done < "$DATA_FILE"
 }
+# (/4)
 
-# --- Інтерактивний селектор Site для нового або існуючого запису ---
+# (5) Interactive Site selector for a new or existing entry
 choose_site_prompt() {
     local default_site="$1"
     load_sites
 
-    echo -e "\033[1mОберіть Site для запису:\033[0m" >&2
+    echo -e "\033[1mSelect Site for the record:\033[0m" >&2
     local i
     for ((i = 0; i < ${#sites[@]}; i++)); do
         if [[ "${sites[$i]}" == "$default_site" ]]; then
-            printf "  %d) %s \e[2m(поточний)\e[0m\n" "$((i + 1))" "${sites[$i]}" >&2
+            printf "  %d) %s \e[2m(current)\e[0m\n" "$((i + 1))" "${sites[$i]}" >&2
         else
             printf "  %d) %s\n" "$((i + 1))" "${sites[$i]}" >&2
         fi
     done
-    printf "  n) + Створити новий Site\n" >&2
+    printf "  n) + Create new Site\n" >&2
 
     local choice new_site
     while true; do
-        read -rp "Вибір [Enter = ${default_site}]: " choice
+        read -rp "Choice [Enter = ${default_site}]: " choice
         choice="$(trim "$choice")"
 
         if [[ -z "$choice" ]]; then
             printf '%s' "$default_site"
             return 0
         elif [[ "$choice" == "n" || "$choice" == "N" ]]; then
-            read -rp "Назва нового Site: " new_site
+            read -rp "New Site name: " new_site
             new_site="$(trim "${new_site//,/}")"
             if [[ -n "$new_site" ]]; then
                 printf '%s' "$new_site"
                 return 0
             fi
-            echo "Назва не може бути порожньою." >&2
+            echo "Name cannot be empty." >&2
         elif [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#sites[@]} )); then
             printf '%s' "${sites[$((choice - 1))]}"
             return 0
         else
-            echo "Невірний вибір. Введіть номер, 'n' або натисніть Enter." >&2
+            echo "Invalid choice. Enter a number, 'n', or press Enter." >&2
         fi
     done
 }
+# (/5)
 
-# --- Додавання нового Site ---
+# (6) Adding a new Site
 add_new_site() {
     tput cnorm
     echo
-    read -rp "Назва нового Site (напр. Outer, Office): " new_site
+    read -rp "New Site name (e.g., Outer, Office): " new_site
     new_site="$(trim "${new_site//,/}")"
 
     if [[ -z "$new_site" ]]; then
-        echo "Скасовано: порожня назва."
+        echo "Canceled: empty name."
         sleep 1
         return 1
     fi
@@ -207,12 +212,13 @@ add_new_site() {
 
     printf '%s,,,\n' "$new_site" >> "$DATA_FILE"
     CREATED_SITE="$new_site"
-    echo "Додано Site: $new_site"
+    echo "Added Site: $new_site"
     sleep 0.6
     return 0
 }
+# (/6)
 
-# --- Додавання нового запису + автоматичний ssh-copy-id ---
+# (7) Adding a new record + automatic ssh-copy-id
 add_new_entry() {
     local current_site="$1"
     tput cnorm
@@ -221,37 +227,38 @@ add_new_entry() {
     local target_site
     target_site="$(choose_site_prompt "$current_site")"
 
-    read -rp "Назва сервера (напр. VPS Frankfurt): " new_name
+    read -rp "Server name (e.g., VPS Frankfurt): " new_name
     new_name="$(trim "${new_name//,/}")"
 
-    read -rp "SSH target (user@ip або hostname): " new_target
+    read -rp "SSH target (user@ip or hostname): " new_target
     new_target="$(trim "${new_target//,/}")"
 
-    read -rp "Шлях до ключа [Enter = ${DEFAULT_KEY}]: " new_key
+    read -rp "Path to key [Enter = ${DEFAULT_KEY}]: " new_key
     new_key="$(trim "${new_key//,/}")"
 
     if [[ -z "$new_name" || -z "$new_target" ]]; then
-        echo "Помилка: назва та SSH target обов'язкові."
+        echo "Error: name and SSH target are required."
         sleep 1.2
         return 1
     fi
 
     printf '%s,%s,%s,%s\n' "$target_site" "$new_name" "$new_target" "$new_key" >> "$DATA_FILE"
-    echo "Запис '$new_name' збережено у Site '$target_site'."
+    echo "Record '$new_name' saved in Site '$target_site'."
 
     local effective_key="${new_key:-$DEFAULT_KEY}"
     local do_copy
-    read -rp "Скопіювати SSH-ключ через ssh-copy-id зараз? [Y/n]: " do_copy
+    read -rp "Copy SSH key via ssh-copy-id now? [Y/n]: " do_copy
     do_copy="$(trim "$do_copy")"
 
-    if [[ -z "$do_copy" || "$do_copy" =~ ^[YyТт]$ ]]; then
+    if [[ -z "$do_copy" || "$do_copy" =~ ^[YyТт]$ ]]; then # Easter Egg for Ukraine
         copy_ssh_key "$effective_key" "$new_target"
     fi
 
     return 0
 }
+# (/7)
 
-# --- Зміна Site для вибраного запису ---
+# (8) Changing Site for the selected entry
 move_entry_site() {
     local current_site="$1"
     local target_name="$2"
@@ -259,7 +266,7 @@ move_entry_site() {
 
     tput cnorm
     echo
-    echo -e "Зміна Site для: \033[1m${target_name}\033[0m (${target_addr})"
+    echo -e "Changing Site for: \033[1m${target_name}\033[0m (${target_addr})"
     local new_site
     new_site="$(choose_site_prompt "$current_site")"
 
@@ -286,11 +293,12 @@ move_entry_site() {
     done < "$DATA_FILE"
 
     mv "$tmp_file" "$DATA_FILE"
-    echo "Перенесено до Site '$new_site'."
+    echo "Moved to Site '$new_site'."
     sleep 0.7
 }
+# (/8)
 
-# --- Універсальний рендер інтерактивного меню ---
+# (9) Universal interactive menu renderer
 run_menu() {
     local header="$1"
     local allow_back="$2"
@@ -372,8 +380,9 @@ run_menu() {
         tput cuu "$num_options"
     done
 }
+# (/9)
 
-# --- Меню вибору сервера всередині Site ---
+# (10) Server selection menu within a Site
 site_entries_loop() {
     local current_site="$1"
 
@@ -393,11 +402,11 @@ site_entries_loop() {
         done
 
         menu_labels+=("+ Add new entry")
-        menu_hints+=("додати сервер")
+        menu_hints+=("add server")
         menu_actions+=("ADD_ENTRY")
 
         menu_labels+=("Custom")
-        menu_hints+=("ручне введення")
+        menu_hints+=("manual input")
         menu_actions+=("CUSTOM")
 
         menu_labels+=("← Back to Sites")
@@ -408,7 +417,7 @@ site_entries_loop() {
         menu_hints+=("")
         menu_actions+=("EXIT")
 
-        run_menu "Site: ${current_site} — Оберіть сервер (m = змінити Site, c = ssh-copy-id):" 1 1
+        run_menu "Site: ${current_site} — Select server (m = change Site, c = ssh-copy-id):" 1 1
 
         if [[ "$MENU_RESULT" == "BACK" ]]; then
             return 0
@@ -438,12 +447,12 @@ site_entries_loop() {
                 add_new_entry "$current_site"
                 ;;
             CUSTOM)
-                read -rp "Введіть username: " custom_user
-                read -rp "Введіть IP/Hostname: " custom_ip
+                read -rp "Enter username: " custom_user
+                read -rp "Enter IP/Hostname: " custom_ip
                 if [[ -n "$custom_user" && -n "$custom_ip" ]]; then
                     exec ssh -i "$DEFAULT_KEY" "${custom_user}@${custom_ip}"
                 else
-                    echo "Помилка: некоректні дані."
+                    echo "Error: invalid input."
                     sleep 1
                 fi
                 ;;
@@ -451,14 +460,15 @@ site_entries_loop() {
                 return 0
                 ;;
             EXIT)
-                echo "Вихід..."
+                echo "Exiting..."
                 exit 0
                 ;;
         esac
     done
 }
+# (/10)
 
-# --- Головний цикл: вибір Site ---
+# (11) Main loop: Site selection
 init_data_file
 
 while true; do
@@ -476,14 +486,14 @@ while true; do
     done
 
     menu_labels+=("+ Add new site")
-    menu_hints+=("нова локація")
+    menu_hints+=("new location")
     menu_actions+=("ADD_SITE")
 
     menu_labels+=("Exit")
     menu_hints+=("")
     menu_actions+=("EXIT")
 
-    run_menu "Оберіть Site (Стрілки/Цифри + Enter):" 0 0
+    run_menu "Select Site (Arrows/Numbers + Enter):" 0 0
 
     idx="${MENU_RESULT#SELECT:}"
     act="${menu_actions[$idx]}"
@@ -499,8 +509,9 @@ while true; do
             fi
             ;;
         EXIT)
-            echo "Вихід..."
+            echo "Exiting..."
             exit 0
             ;;
     esac
 done
+# (/11)
