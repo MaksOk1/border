@@ -83,9 +83,9 @@ render_bottom_bar() {
     print_line " ${C_CYAN}ℹ${C_RESET} ${info_text}"
     print_line " ${tab_line_1}"
     if [[ -n "$tab_line_2" ]]; then
-        print_line " ${tab_line_2}"
+        print_last_line " ${tab_line_2}"
     else
-        print_line ""
+        print_last_line ""
     fi
 }
 

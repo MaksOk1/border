@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 
-shopt -s checkwinsize
-
 # Default SSH key and storage paths
 DEFAULT_KEY="/home/hopper/.ssh/id_ed25519"
 DATA_DIR="/var/ssh-menu"
@@ -31,6 +29,7 @@ cleanup() {
 }
 trap 'cleanup' EXIT
 trap 'cleanup; echo; exit 0' INT TERM
+trap 'update_term_size' WINCH
 
 # Trim whitespace in-place via nameref without spawning subshells
 trim_var() {
@@ -52,16 +51,22 @@ expand_path() {
 }
 
 update_term_size() {
-    if [[ -n "$LINES" && -n "$COLUMNS" ]]; then
-        TERM_ROWS="$LINES"
-        TERM_COLS="$COLUMNS"
+    local sz
+    if sz="$(stty size </dev/tty 2>/dev/null)" && [[ -n "$sz" ]]; then
+        TERM_ROWS="${sz% *}"
+        TERM_COLS="${sz#* }"
     else
-        TERM_ROWS="$(tput lines 2>/dev/null || echo 24)"
-        TERM_COLS="$(tput cols 2>/dev/null || echo 80)"
+        TERM_ROWS="${LINES:-24}"
+        TERM_COLS="${COLUMNS:-80}"
     fi
 }
 
 # Print a single line and clear to EOL
 print_line() {
     printf "%b\e[K\n" "$1"
+}
+
+# Print the final bottom line without trailing newline to prevent terminal scroll
+print_last_line() {
+    printf "%b\e[K" "$1"
 }
