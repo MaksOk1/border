@@ -35,10 +35,15 @@ action_copy_ssh_key() {
 
 action_add_site() {
     clear
-    tput cnorm
-    echo -e "${C_BOLD}Add New Site${C_RESET}\n"
-    read -rp "New Site name (e.g., ssh.domain.com, Office): " new_site
-    new_site="${new_site//,/}"
+    print_line "${C_BOLD}Add New Site${C_RESET}"
+    print_line ""
+
+    if ! prompt_input 2 "New Site name (e.g., ssh.domain.com, Office): " "Enter site group name or press Esc to go back"; then
+        STATUS_MSG="Add site canceled."
+        return 1
+    fi
+
+    local new_site="${INPUT_VALUE//,/}"
     trim_var new_site
 
     if [[ -z "$new_site" ]]; then
@@ -55,10 +60,15 @@ action_add_site() {
 action_rename_site() {
     local old_site="$1"
     clear
-    tput cnorm
-    echo -e "${C_BOLD}Rename Site: ${old_site}${C_RESET}\n"
-    read -rp "New name [${old_site}]: " new_site
-    new_site="${new_site//,/}"
+    print_line "${C_BOLD}Rename Site: ${old_site}${C_RESET}"
+    print_line ""
+
+    if ! prompt_input 2 "New name [${old_site}]: " "Leave empty to keep '${old_site}' or press Esc to go back"; then
+        STATUS_MSG="Rename canceled."
+        return 1
+    fi
+
+    local new_site="${INPUT_VALUE//,/}"
     trim_var new_site
 
     if [[ -z "$new_site" || "$new_site" == "$old_site" ]]; then
@@ -85,19 +95,28 @@ action_remove_site() {
 action_add_entry() {
     local current_site="$1"
     clear
-    tput cnorm
-    echo -e "${C_BOLD}Add New Host in Site: ${current_site}${C_RESET}\n"
+    print_line "${C_BOLD}Add New Host in Site: ${current_site}${C_RESET}"
+    print_line ""
 
-    read -rp "Server name (e.g., VPS Frankfurt): " new_name
-    new_name="${new_name//,/}"
+    if ! prompt_input 2 "Server name (e.g., VPS Frankfurt): " "Enter display name for this host"; then
+        STATUS_MSG="Add host canceled."
+        return 1
+    fi
+    local new_name="${INPUT_VALUE//,/}"
     trim_var new_name
 
-    read -rp "SSH target (user@ip or hostname): " new_target
-    new_target="${new_target//,/}"
+    if ! prompt_input 3 "SSH target (user@ip or hostname): " "Enter user@host or SSH config alias"; then
+        STATUS_MSG="Add host canceled."
+        return 1
+    fi
+    local new_target="${INPUT_VALUE//,/}"
     trim_var new_target
 
-    read -rp "Path to key [Enter = ${DEFAULT_KEY}]: " new_key
-    new_key="${new_key//,/}"
+    if ! prompt_input 4 "Path to key [Enter = ${DEFAULT_KEY}]: " "Leave empty to use default key"; then
+        STATUS_MSG="Add host canceled."
+        return 1
+    fi
+    local new_key="${INPUT_VALUE//,/}"
     trim_var new_key
     expand_path new_key
 
@@ -113,12 +132,12 @@ action_add_entry() {
     STATUS_MSG="Added '${new_name}' to '${current_site}'."
 
     local effective_key="${stored_key:-$DEFAULT_KEY}"
-    local do_copy
-    read -rp "Copy SSH key via ssh-copy-id now? [Y/n]: " do_copy
-    trim_var do_copy
-
-    if [[ -z "$do_copy" || "$do_copy" =~ ^[YyТт]$ ]]; then
-        action_copy_ssh_key "$effective_key" "$new_target"
+    if prompt_input 5 "Copy SSH key via ssh-copy-id now? [Y/n]: " "Press Enter/Y to copy key or N/Esc to skip"; then
+        local do_copy="$INPUT_VALUE"
+        trim_var do_copy
+        if [[ -z "$do_copy" || "$do_copy" =~ ^[YyТт]$ ]]; then
+            action_copy_ssh_key "$effective_key" "$new_target"
+        fi
     fi
     return 0
 }
@@ -130,21 +149,30 @@ action_edit_entry() {
     local old_key="$4"
 
     clear
-    tput cnorm
-    echo -e "${C_BOLD}Edit Entry in ${current_site}${C_RESET} ${C_DIM}(press Enter to keep current value)${C_RESET}\n"
+    print_line "${C_BOLD}Edit Entry in ${current_site}${C_RESET} ${C_DIM}(press Enter to keep current value)${C_RESET}"
+    print_line ""
 
-    read -rp "Server name [${old_name}]: " new_name
-    new_name="${new_name//,/}"
+    if ! prompt_input 2 "Server name [${old_name}]: " "Leave empty to keep '${old_name}'"; then
+        STATUS_MSG="Edit canceled."
+        return 1
+    fi
+    local new_name="${INPUT_VALUE//,/}"
     trim_var new_name
     [[ -z "$new_name" ]] && new_name="$old_name"
 
-    read -rp "SSH target [${old_target}]: " new_target
-    new_target="${new_target//,/}"
+    if ! prompt_input 3 "SSH target [${old_target}]: " "Leave empty to keep '${old_target}'"; then
+        STATUS_MSG="Edit canceled."
+        return 1
+    fi
+    local new_target="${INPUT_VALUE//,/}"
     trim_var new_target
     [[ -z "$new_target" ]] && new_target="$old_target"
 
-    read -rp "Key path [${old_key}]: " new_key
-    new_key="${new_key//,/}"
+    if ! prompt_input 4 "Key path [${old_key}]: " "Leave empty to keep '${old_key}'"; then
+        STATUS_MSG="Edit canceled."
+        return 1
+    fi
+    local new_key="${INPUT_VALUE//,/}"
     trim_var new_key
     [[ -z "$new_key" ]] && new_key="$old_key"
     expand_path new_key
@@ -204,11 +232,21 @@ action_move_entry() {
 
 action_custom_ssh() {
     clear
-    tput cnorm
-    echo -e "${C_BOLD}Custom SSH Connection${C_RESET}\n"
-    read -rp "Username: " custom_user
-    read -rp "IP / Hostname: " custom_ip
+    print_line "${C_BOLD}Custom SSH Connection${C_RESET}"
+    print_line ""
+
+    if ! prompt_input 2 "Username: " "Enter remote SSH username"; then
+        STATUS_MSG="Custom SSH canceled."
+        return 1
+    fi
+    local custom_user="$INPUT_VALUE"
     trim_var custom_user
+
+    if ! prompt_input 3 "IP / Hostname: " "Enter IP address or domain name"; then
+        STATUS_MSG="Custom SSH canceled."
+        return 1
+    fi
+    local custom_ip="$INPUT_VALUE"
     trim_var custom_ip
 
     if [[ -n "$custom_user" && -n "$custom_ip" ]]; then

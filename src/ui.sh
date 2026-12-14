@@ -193,6 +193,128 @@ prompt_bottom_confirm() {
     done
 }
 
+# Interactive line input with cursor navigation and Esc-to-back support
+# Sets INPUT_VALUE and returns 0 on Enter, or returns 1 on Esc
+prompt_input() {
+    local row="$1"
+    local label="$2"
+    local hint="${3:-Type value and press Enter}"
+
+    local buf=""
+    local pos=0
+    local view_start=0
+    local key seq c1 cn
+    local prev_rows=0 prev_cols=0
+    local -a input_hints=("Enter|Confirm" "←/→|Move Cursor" "Esc|Back")
+
+    while true; do
+        update_term_size
+        build_bottom_hint_lines "$TERM_COLS" "${input_hints[@]}"
+        local bottom_rows=$((3 + ${#bottom_hint_lines[@]}))
+
+        printf '\e[?7l'
+        tput civis
+
+        if (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )); then
+            local r
+            for ((r = row + 1; r < TERM_ROWS - bottom_rows; r++)); do
+                tput cup "$r" 0
+                printf '\e[K'
+            done
+            prev_rows=$TERM_ROWS
+            prev_cols=$TERM_COLS
+        fi
+
+        tput cup $((TERM_ROWS - bottom_rows)) 0
+        render_bottom_bar "$TERM_COLS" "${C_DIM}${hint}${C_RESET}" "${input_hints[@]}"
+
+        local label_len=${#label}
+        local avail_w=$((TERM_COLS - label_len - 1))
+        (( avail_w < 8 )) && avail_w=8
+
+        if (( pos < view_start )); then
+            view_start=$pos
+        elif (( pos >= view_start + avail_w )); then
+            view_start=$((pos - avail_w + 1))
+        fi
+
+        local vis_buf="${buf:view_start:avail_w}"
+        tput cup "$row" 0
+        printf '%s%s\e[K' "$label" "$vis_buf"
+
+        local cursor_col=$((label_len + pos - view_start))
+        (( cursor_col >= TERM_COLS )) && cursor_col=$((TERM_COLS - 1))
+        tput cup "$row" "$cursor_col"
+        printf '\e[?7h'
+        tput cnorm
+
+        IFS= read -rsn1 key
+
+        if [[ "$key" == $'\x1b' ]]; then
+            seq=""
+            if IFS= read -rsn1 -t 0.03 c1; then
+                seq+="$c1"
+                if [[ "$c1" == "[" || "$c1" == "O" ]]; then
+                    while IFS= read -rsn1 -t 0.01 cn; do
+                        seq+="$cn"
+                        [[ "$cn" =~ [@-~] ]] && break
+                    done
+                fi
+            fi
+
+            if [[ -z "$seq" ]]; then
+                tput cup "$row" 0
+                printf '%s%s\e[K\n' "$label" "$buf"
+                return 1
+            fi
+
+            case "$seq" in
+                '[D'|'OD') # Left arrow: move cursor left to fix typos
+                    (( pos > 0 )) && (( --pos ))
+                    ;;
+                '[C'|'OC') # Right arrow: move cursor right
+                    (( pos < ${#buf} )) && (( ++pos ))
+                    ;;
+                '[H'|'[1~'|'OH') # Home
+                    pos=0
+                    ;;
+                '[F'|'[4~'|'OF') # End
+                    pos=${#buf}
+                    ;;
+                '[3~') # Delete
+                    if (( pos < ${#buf} )); then
+                        buf="${buf:0:pos}${buf:pos+1}"
+                    fi
+                    ;;
+            esac
+
+        elif [[ -z "$key" ]]; then
+            tput cup "$row" 0
+            printf '%s%s\e[K\n' "$label" "$buf"
+            INPUT_VALUE="$buf"
+            return 0
+
+        elif [[ "$key" == $'\x7f' || "$key" == $'\x08' ]]; then
+            if (( pos > 0 )); then
+                buf="${buf:0:pos-1}${buf:pos}"
+                (( --pos ))
+            fi
+
+        elif [[ "$key" == $'\x01' ]]; then # Ctrl+A
+            pos=0
+        elif [[ "$key" == $'\x05' ]]; then # Ctrl+E
+            pos=${#buf}
+        elif [[ "$key" == $'\x15' ]]; then # Ctrl+U
+            buf="${buf:pos}"
+            pos=0
+
+        elif [[ ! "$key" < $'\x20' ]]; then
+            buf="${buf:0:pos}${key}${buf:pos}"
+            (( ++pos ))
+        fi
+    done
+}
+
 # Universal reusable menu engine
 # Sets MENU_RESULT to:
 #   SELECT:<payload> | FAV_CONNECT:<entry_idx> | BACK |
