@@ -1,5 +1,20 @@
 #!/usr/bin/env bash
 
+# Launch SSH session cleanly with optional identity file
+_exec_ssh() {
+    local key_path="$1"
+    local target="$2"
+    expand_path key_path
+
+    cleanup
+    clear
+    if [[ -n "$key_path" && -f "$key_path" ]]; then
+        exec ssh -i "$key_path" "$target"
+    else
+        exec ssh "$target"
+    fi
+}
+
 # Menu for entries inside a specific Site (e.g., ssh.domain.com)
 site_entries_loop() {
     local current_site="$1"
@@ -17,9 +32,7 @@ site_entries_loop() {
                 ;;
             SELECT:*|FAV_CONNECT:*)
                 local e_idx="${MENU_RESULT#*:}"
-                tput cnorm
-                clear
-                exec ssh -i "${entry_keys[$e_idx]}" "${entry_targets[$e_idx]}"
+                _exec_ssh "${entry_keys[$e_idx]}" "${entry_targets[$e_idx]}"
                 ;;
             ACT_FAV:*)
                 local e_idx="${MENU_RESULT#ACT_FAV:}"
@@ -63,7 +76,7 @@ sites_menu_loop() {
 
         case "$MENU_RESULT" in
             BACK)
-                tput cnorm
+                cleanup
                 clear
                 exit 0
                 ;;

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+shopt -s checkwinsize
+
 # Default SSH key and storage paths
 DEFAULT_KEY="/home/hopper/.ssh/id_ed25519"
 DATA_DIR="/var/ssh-menu"
@@ -8,6 +10,9 @@ MAX_FAVORITES=9
 
 # Transient status line shown in the bottom info bar
 STATUS_MSG=""
+TMP_FILE=""
+TERM_ROWS=24
+TERM_COLS=80
 
 # ANSI styling
 C_RESET=$'\e[0m'
@@ -20,36 +25,43 @@ C_RED=$'\e[1;31m'
 C_REV=$'\e[7m'
 
 cleanup() {
+    [[ -n "$TMP_FILE" && -f "$TMP_FILE" ]] && rm -f "$TMP_FILE"
+    printf '\e[?7h' 2>/dev/null || true
     tput cnorm 2>/dev/null || true
 }
 trap 'cleanup' EXIT
 trap 'cleanup; echo; exit 0' INT TERM
 
-trim() {
-    local s="$1"
-    s="${s//$'\r'/}"
-    s="${s//$'\u00A0'/ }"
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "$s"
+# Trim whitespace in-place via nameref without spawning subshells
+trim_var() {
+    local -n _ref="$1"
+    _ref="${_ref//$'\r'/}"
+    _ref="${_ref//$'\u00A0'/ }"
+    _ref="${_ref#"${_ref%%[![:space:]]*}"}"
+    _ref="${_ref%"${_ref##*[![:space:]]}"}"
 }
 
-get_term_rows() {
-    local rows
-    rows="$(tput lines 2>/dev/null)"
-    printf '%s' "${rows:-24}"
+# Expand leading tilde in file paths
+expand_path() {
+    local -n _path="$1"
+    if [[ "$_path" == "~" ]]; then
+        _path="$HOME"
+    elif [[ "$_path" == "~/"* ]]; then
+        _path="${HOME}/${_path:2}"
+    fi
 }
 
-get_term_cols() {
-    local cols
-    cols="$(tput cols 2>/dev/null)"
-    printf '%s' "${cols:-80}"
+update_term_size() {
+    if [[ -n "$LINES" && -n "$COLUMNS" ]]; then
+        TERM_ROWS="$LINES"
+        TERM_COLS="$COLUMNS"
+    else
+        TERM_ROWS="$(tput lines 2>/dev/null || echo 24)"
+        TERM_COLS="$(tput cols 2>/dev/null || echo 80)"
+    fi
 }
 
-# Print a single line truncated safely to terminal width and clear to EOL
+# Print a single line and clear to EOL
 print_line() {
-    local text="$1"
-    local cols
-    cols="$(get_term_cols)"
-    printf "%b\e[K\n" "$text"
+    printf "%b\e[K\n" "$1"
 }

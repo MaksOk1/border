@@ -92,20 +92,20 @@ render_bottom_bar() {
 # Inline confirmation prompt rendered inside the bottom tab bar
 prompt_bottom_confirm() {
     local question="$1"
-    local rows cols
-    rows="$(get_term_rows)"
-    cols="$(get_term_cols)"
+    update_term_size
 
-    tput cup $((rows - 4)) 0
+    printf '\e[?7l'
+    tput cup $((TERM_ROWS - 4)) 0
     render_bottom_bar \
-        "$cols" \
+        "$TERM_COLS" \
         "${C_YELLOW}${question}${C_RESET}" \
         "${C_REV} Y / Enter ${C_RESET} Confirm   ${C_REV} N / Esc ${C_RESET} Cancel" \
         ""
+    printf '\e[?7h'
 
     local key seq
     while true; do
-        read -rsn1 key
+        IFS= read -rsn1 key
         if [[ "$key" == $'\x1b' ]]; then
             read -rsn4 -t 0.05 seq
             return 1
@@ -130,13 +130,22 @@ run_menu() {
 
     local scroll_offset=0
     local key seq rows cols avail_rows total_disp
+    local prev_rows=0 prev_cols=0
 
     clear
     tput civis
 
     while true; do
-        rows="$(get_term_rows)"
-        cols="$(get_term_cols)"
+        update_term_size
+        rows="$TERM_ROWS"
+        cols="$TERM_COLS"
+
+        if (( rows != prev_rows || cols != prev_cols )); then
+            clear
+            prev_rows=$rows
+            prev_cols=$cols
+        fi
+
         # Reserve 2 lines for header + 4 lines for bottom info/tab bar
         avail_rows=$((rows - 6))
         (( avail_rows < 3 )) && avail_rows=3
@@ -151,7 +160,7 @@ run_menu() {
             (( selected >= total_disp )) && selected=$((total_disp - 1))
             (( selected < 0 )) && selected=0
             if [[ "${disp_payloads[$selected]}" == "SEP" ]]; then
-                (( selected + 1 < total_disp )) && ((selected++)) || ((selected--))
+                (( selected + 1 < total_disp )) && ((++selected)) || ((selected--))
             fi
         fi
 
@@ -162,6 +171,9 @@ run_menu() {
             scroll_offset=$((selected - avail_rows + 1))
         fi
         (( scroll_offset < 0 )) && scroll_offset=0
+
+        # Disable line wrapping during frame render to keep layout intact
+        printf '\e[?7l'
 
         # Draw Header
         tput cup 0 0
@@ -219,9 +231,10 @@ run_menu() {
         esac
 
         render_bottom_bar "$cols" "$info_line" "$tabs_1" "$tabs_2"
+        printf '\e[?7h'
 
         # Read user input
-        read -rsn1 key
+        IFS= read -rsn1 key
         STATUS_MSG=""
 
         if [[ "$key" == $'\x1b' ]]; then
@@ -248,19 +261,31 @@ run_menu() {
                     ;;
                 '[B') # Down
                     if (( total_disp > 0 )); then
-                        ((selected++))
+                        ((++selected))
                         (( selected >= total_disp )) && selected=0
                         if [[ "${disp_payloads[$selected]}" == "SEP" ]]; then
-                            ((selected++))
+                            ((++selected))
                             (( selected >= total_disp )) && selected=0
                         fi
+                    fi
+                    ;;
+                '[H'|'[1~'|'OH') # Home
+                    if (( total_disp > 0 )); then
+                        selected=0
+                        [[ "${disp_payloads[$selected]}" == "SEP" ]] && ((++selected))
+                    fi
+                    ;;
+                '[F'|'[4~'|'OF') # End
+                    if (( total_disp > 0 )); then
+                        selected=$((total_disp - 1))
+                        [[ "${disp_payloads[$selected]}" == "SEP" ]] && ((selected--))
                     fi
                     ;;
                 '[5~') # Page Up
                     if (( total_disp > 0 )); then
                         selected=$((selected - avail_rows))
                         (( selected < 0 )) && selected=0
-                        [[ "${disp_payloads[$selected]}" == "SEP" ]] && ((selected++))
+                        [[ "${disp_payloads[$selected]}" == "SEP" ]] && ((++selected))
                     fi
                     ;;
                 '[6~') # Page Down
@@ -295,6 +320,7 @@ run_menu() {
                     ;;
                 'OR'|'[13~') # F3 -> Remove
                     if [[ "$mode" != "picker" && $total_disp -gt 0 ]]; then
+                        tput cnorm
                         MENU_RESULT="ACT_REMOVE:${disp_payloads[$selected]}"
                         MENU_CURSOR=$selected
                         return 0
@@ -364,6 +390,7 @@ run_menu() {
             MENU_CURSOR=$selected
             return 0
         elif [[ "$key" == $'\x12' && "$mode" != "picker" && $total_disp -gt 0 ]]; then # Ctrl+R
+            tput cnorm
             MENU_RESULT="ACT_REMOVE:${disp_payloads[$selected]}"
             MENU_CURSOR=$selected
             return 0

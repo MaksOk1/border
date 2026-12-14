@@ -28,67 +28,108 @@ EOF
     fi
 }
 
+# Parse a non-comment CSV line into csv_* variables without subshells
+_parse_csv_line() {
+    local raw="$1"
+    raw="${raw//$'\r'/}"
+    local check="$raw"
+    trim_var check
+    [[ -z "$check" || "$check" == \#* ]] && return 1
+
+    IFS=',' read -r csv_site csv_name csv_target csv_key csv_fav <<< "$raw"
+    trim_var csv_site
+    trim_var csv_name
+    trim_var csv_target
+    trim_var csv_key
+    trim_var csv_fav
+    [[ "$csv_fav" != "1" ]] && csv_fav="0"
+    return 0
+}
+
+_begin_csv_write() {
+    TMP_FILE="${DATA_FILE}.tmp.$$"
+    : > "$TMP_FILE"
+}
+
+_commit_csv_write() {
+    mv "$TMP_FILE" "$DATA_FILE"
+    TMP_FILE=""
+}
+
 # Load unique sites sorted alphabetically with host & favorite counts
 load_sites() {
-    sites=()
-    site_counts=()
-    site_fav_counts=()
+    local -a raw_sites=() raw_counts=() raw_favs=()
+    local -A site_idx_map=()
 
-    local line site name target key fav idx found
+    local line idx
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]] && continue
+        _parse_csv_line "$line" || continue
+        [[ -z "$csv_site" ]] && continue
 
-        IFS=',' read -r site name target key fav <<< "$line"
-        site="$(trim "$site")"
-        name="$(trim "$name")"
-        target="$(trim "$target")"
-        fav="$(trim "$fav")"
-        [[ "$fav" != "1" ]] && fav="0"
-
-        [[ -z "$site" ]] && continue
-
-        found=-1
-        for ((idx = 0; idx < ${#sites[@]}; idx++)); do
-            if [[ "${sites[$idx]}" == "$site" ]]; then
-                found=$idx
-                break
-            fi
-        done
-
-        if (( found == -1 )); then
-            sites+=("$site")
-            if [[ -n "$name" && -n "$target" ]]; then
-                site_counts+=(1)
-                site_fav_counts+=("$fav")
-            else
-                site_counts+=(0)
-                site_fav_counts+=(0)
+        if [[ -v "site_idx_map[$csv_site]" ]]; then
+            idx="${site_idx_map[$csv_site]}"
+            if [[ -n "$csv_name" && -n "$csv_target" ]]; then
+                ((++raw_counts[idx]))
+                if (( csv_fav == 1 && raw_favs[idx] < MAX_FAVORITES )); then
+                    ((++raw_favs[idx]))
+                fi
             fi
         else
-            if [[ -n "$name" && -n "$target" ]]; then
-                ((site_counts[found]++))
-                (( fav == 1 )) && ((site_fav_counts[found]++))
+            idx=${#raw_sites[@]}
+            site_idx_map["$csv_site"]=$idx
+            raw_sites+=("$csv_site")
+            if [[ -n "$csv_name" && -n "$csv_target" ]]; then
+                raw_counts+=(1)
+                raw_favs+=("$csv_fav")
+            else
+                raw_counts+=(0)
+                raw_favs+=(0)
             fi
         fi
     done < "$DATA_FILE"
 
-    # Sort sites alphabetically (case-insensitive)
-    local n=${#sites[@]} i j tmp_s tmp_c tmp_f
-    for ((i = 0; i < n; i++)); do
-        for ((j = i + 1; j < n; j++)); do
-            if [[ "${sites[$i],,}" > "${sites[$j],,}" ]]; then
-                tmp_s="${sites[$i]}"; sites[$i]="${sites[$j]}"; sites[$j]="$tmp_s"
-                tmp_c="${site_counts[$i]}"; site_counts[$i]="${site_counts[$j]}"; site_counts[$j]="$tmp_c"
-                tmp_f="${site_fav_counts[$i]}"; site_fav_counts[$i]="${site_fav_counts[$j]}"; site_fav_counts[$j]="$tmp_f"
-            fi
-        done
+    sites=()
+    site_counts=()
+    site_fav_counts=()
+
+    local n=${#raw_sites[@]}
+    (( n == 0 )) && return 0
+
+    # Sort site indices alphabetically (case-insensitive)
+    local -a order=()
+    local i sorted_line
+    mapfile -t order < <(
+        for ((i = 0; i < n; i++)); do
+            printf '%s\t%d\n' "${raw_sites[$i]}" "$i"
+        done | sort -f -t $'\t' -k1,1 | cut -f2
+    )
+
+    for idx in "${order[@]}"; do
+        sites+=("${raw_sites[$idx]}")
+        site_counts+=("${raw_counts[$idx]}")
+        site_fav_counts+=("${raw_favs[$idx]}")
     done
 }
 
 # Load entries for a site sorted alphabetically, with favorite slot mapping (1..9)
 load_entries_for_site() {
     local target_site="$1"
+    local -a raw_names=() raw_targets=() raw_keys=() raw_favs=()
+
+    local line key_resolved
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        _parse_csv_line "$line" || continue
+
+        if [[ "$csv_site" == "$target_site" && -n "$csv_name" && -n "$csv_target" ]]; then
+            key_resolved="${csv_key:-$DEFAULT_KEY}"
+            expand_path key_resolved
+            raw_names+=("$csv_name")
+            raw_targets+=("$csv_target")
+            raw_keys+=("$key_resolved")
+            raw_favs+=("$csv_fav")
+        fi
+    done < "$DATA_FILE"
+
     entry_names=()
     entry_targets=()
     entry_keys=()
@@ -96,51 +137,34 @@ load_entries_for_site() {
     entry_fav_nums=()
     fav_entry_indices=()
 
-    local line site name target key fav
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]] && continue
+    local n=${#raw_names[@]}
+    (( n == 0 )) && return 0
 
-        IFS=',' read -r site name target key fav <<< "$line"
-        site="$(trim "$site")"
-        name="$(trim "$name")"
-        target="$(trim "$target")"
-        key="$(trim "$key")"
-        fav="$(trim "$fav")"
-        [[ "$fav" != "1" ]] && fav="0"
+    # Sort entry indices alphabetically by name (case-insensitive)
+    local -a order=()
+    local i idx
+    mapfile -t order < <(
+        for ((i = 0; i < n; i++)); do
+            printf '%s\t%d\n' "${raw_names[$i]}" "$i"
+        done | sort -f -t $'\t' -k1,1 | cut -f2
+    )
 
-        if [[ "$site" == "$target_site" && -n "$name" && -n "$target" ]]; then
-            entry_names+=("$name")
-            entry_targets+=("$target")
-            entry_keys+=("${key:-$DEFAULT_KEY}")
-            entry_favs+=("$fav")
-        fi
-    done < "$DATA_FILE"
+    local fav_counter=0 pos=0
+    for idx in "${order[@]}"; do
+        entry_names+=("${raw_names[$idx]}")
+        entry_targets+=("${raw_targets[$idx]}")
+        entry_keys+=("${raw_keys[$idx]}")
 
-    # Sort entries alphabetically by name (case-insensitive)
-    local n=${#entry_names[@]} i j tmp
-    for ((i = 0; i < n; i++)); do
-        for ((j = i + 1; j < n; j++)); do
-            if [[ "${entry_names[$i],,}" > "${entry_names[$j],,}" ]]; then
-                tmp="${entry_names[$i]}"; entry_names[$i]="${entry_names[$j]}"; entry_names[$j]="$tmp"
-                tmp="${entry_targets[$i]}"; entry_targets[$i]="${entry_targets[$j]}"; entry_targets[$j]="$tmp"
-                tmp="${entry_keys[$i]}"; entry_keys[$i]="${entry_keys[$j]}"; entry_keys[$j]="$tmp"
-                tmp="${entry_favs[$i]}"; entry_favs[$i]="${entry_favs[$j]}"; entry_favs[$j]="$tmp"
-            fi
-        done
-    done
-
-    # Assign favorite numbers (1..9) in alphabetical order
-    local fav_counter=0
-    for ((i = 0; i < n; i++)); do
-        if [[ "${entry_favs[$i]}" == "1" ]] && (( fav_counter < MAX_FAVORITES )); then
-            ((fav_counter++))
+        if [[ "${raw_favs[$idx]}" == "1" ]] && (( fav_counter < MAX_FAVORITES )); then
+            ((++fav_counter))
+            entry_favs+=("1")
             entry_fav_nums+=("$fav_counter")
-            fav_entry_indices+=("$i")
+            fav_entry_indices+=("$pos")
         else
-            entry_favs[$i]="0"
+            entry_favs+=("0")
             entry_fav_nums+=(0)
         fi
+        ((++pos))
     done
 }
 
@@ -152,42 +176,38 @@ toggle_entry_favorite() {
     load_entries_for_site "$target_site"
     local current_favs=${#fav_entry_indices[@]}
 
-    local tmp_file="${DATA_FILE}.tmp.$$"
+    _begin_csv_write
     local updated=0
-    local line site name target key fav new_fav
+    local line new_fav
 
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        if [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]]; then
-            printf '%s\n' "$line" >> "$tmp_file"
+        if ! _parse_csv_line "$line"; then
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
             continue
         fi
 
-        IFS=',' read -r site name target key fav <<< "$line"
-        fav="$(trim "$fav")"
-        [[ "$fav" != "1" ]] && fav="0"
-
-        if (( updated == 0 )) && [[ "$(trim "$site")" == "$target_site" && "$(trim "$name")" == "$target_name" && "$(trim "$target")" == "$target_addr" ]]; then
-            if [[ "$fav" == "1" ]]; then
+        if (( updated == 0 )) && [[ "$csv_site" == "$target_site" && "$csv_name" == "$target_name" && "$csv_target" == "$target_addr" ]]; then
+            if [[ "$csv_fav" == "1" ]]; then
                 new_fav="0"
                 STATUS_MSG="Removed '${target_name}' from favorites."
             else
                 if (( current_favs >= MAX_FAVORITES )); then
-                    rm -f "$tmp_file"
+                    rm -f "$TMP_FILE"
+                    TMP_FILE=""
                     STATUS_MSG="Limit reached: max ${MAX_FAVORITES} favorites per site."
                     return 1
                 fi
                 new_fav="1"
                 STATUS_MSG="Added '${target_name}' to favorites."
             fi
-            printf '%s,%s,%s,%s,%s\n' "$(trim "$site")" "$(trim "$name")" "$(trim "$target")" "$(trim "$key")" "$new_fav" >> "$tmp_file"
+            printf '%s,%s,%s,%s,%s\n' "$csv_site" "$csv_name" "$csv_target" "$csv_key" "$new_fav" >> "$TMP_FILE"
             updated=1
         else
-            printf '%s\n' "$line" >> "$tmp_file"
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
         fi
     done < "$DATA_FILE"
 
-    mv "$tmp_file" "$DATA_FILE"
+    _commit_csv_write
     return 0
 }
 
@@ -198,23 +218,21 @@ add_entry_record() {
     local new_key="$4"
 
     # Remove empty site placeholder row if present
-    local tmp_file="${DATA_FILE}.tmp.$$"
-    local line site name target key fav
+    _begin_csv_write
+    local line
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        if [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]]; then
-            printf '%s\n' "$line" >> "$tmp_file"
+        if ! _parse_csv_line "$line"; then
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
             continue
         fi
-        IFS=',' read -r site name target key fav <<< "$line"
-        if [[ "$(trim "$site")" == "$target_site" && -z "$(trim "$name")" && -z "$(trim "$target")" ]]; then
+        if [[ "$csv_site" == "$target_site" && -z "$csv_name" && -z "$csv_target" ]]; then
             continue
         fi
-        printf '%s\n' "$line" >> "$tmp_file"
+        printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
     done < "$DATA_FILE"
 
-    printf '%s,%s,%s,%s,0\n' "$target_site" "$new_name" "$new_target" "$new_key" >> "$tmp_file"
-    mv "$tmp_file" "$DATA_FILE"
+    printf '%s,%s,%s,%s,0\n' "$target_site" "$new_name" "$new_target" "$new_key" >> "$TMP_FILE"
+    _commit_csv_write
 }
 
 update_entry_record() {
@@ -225,30 +243,25 @@ update_entry_record() {
     local new_target="$5"
     local new_key="$6"
 
-    local tmp_file="${DATA_FILE}.tmp.$$"
+    _begin_csv_write
     local updated=0
-    local line site name target key fav
+    local line
 
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        if [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]]; then
-            printf '%s\n' "$line" >> "$tmp_file"
+        if ! _parse_csv_line "$line"; then
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
             continue
         fi
 
-        IFS=',' read -r site name target key fav <<< "$line"
-        fav="$(trim "$fav")"
-        [[ "$fav" != "1" ]] && fav="0"
-
-        if (( updated == 0 )) && [[ "$(trim "$site")" == "$target_site" && "$(trim "$name")" == "$old_name" && "$(trim "$target")" == "$old_target" ]]; then
-            printf '%s,%s,%s,%s,%s\n' "$target_site" "$new_name" "$new_target" "$new_key" "$fav" >> "$tmp_file"
+        if (( updated == 0 )) && [[ "$csv_site" == "$target_site" && "$csv_name" == "$old_name" && "$csv_target" == "$old_target" ]]; then
+            printf '%s,%s,%s,%s,%s\n' "$target_site" "$new_name" "$new_target" "$new_key" "$csv_fav" >> "$TMP_FILE"
             updated=1
         else
-            printf '%s\n' "$line" >> "$tmp_file"
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
         fi
     done < "$DATA_FILE"
 
-    mv "$tmp_file" "$DATA_FILE"
+    _commit_csv_write
 }
 
 delete_entry_record() {
@@ -256,34 +269,34 @@ delete_entry_record() {
     local target_name="$2"
     local target_addr="$3"
 
-    local tmp_file="${DATA_FILE}.tmp.$$"
+    _begin_csv_write
     local deleted=0
     local remaining_in_site=0
-    local line site name target key fav
+    local line
 
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        if [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]]; then
-            printf '%s\n' "$line" >> "$tmp_file"
+        if ! _parse_csv_line "$line"; then
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
             continue
         fi
 
-        IFS=',' read -r site name target key fav <<< "$line"
-        if (( deleted == 0 )) && [[ "$(trim "$site")" == "$target_site" && "$(trim "$name")" == "$target_name" && "$(trim "$target")" == "$target_addr" ]]; then
+        if (( deleted == 0 )) && [[ "$csv_site" == "$target_site" && "$csv_name" == "$target_name" && "$csv_target" == "$target_addr" ]]; then
             deleted=1
             continue
         fi
 
-        [[ "$(trim "$site")" == "$target_site" ]] && ((remaining_in_site++))
-        printf '%s\n' "$line" >> "$tmp_file"
+        if [[ "$csv_site" == "$target_site" && -n "$csv_name" && -n "$csv_target" ]]; then
+            ((++remaining_in_site))
+        fi
+        printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
     done < "$DATA_FILE"
 
     # Keep the site alive with a placeholder if its last entry was removed
     if (( remaining_in_site == 0 )); then
-        printf '%s,,,,0\n' "$target_site" >> "$tmp_file"
+        printf '%s,,,,0\n' "$target_site" >> "$TMP_FILE"
     fi
 
-    mv "$tmp_file" "$DATA_FILE"
+    _commit_csv_write
 }
 
 move_entry_record() {
@@ -292,41 +305,38 @@ move_entry_record() {
     local target_addr="$3"
     local new_site="$4"
 
-    local tmp_file="${DATA_FILE}.tmp.$$"
+    _begin_csv_write
     local moved=0
     local remaining_in_old=0
-    local line site name target key fav
+    local line
 
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        if [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]]; then
-            printf '%s\n' "$line" >> "$tmp_file"
+        if ! _parse_csv_line "$line"; then
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
             continue
         fi
-
-        IFS=',' read -r site name target key fav <<< "$line"
-        fav="$(trim "$fav")"
-        [[ "$fav" != "1" ]] && fav="0"
 
         # Drop empty placeholder on destination site if present
-        if [[ "$(trim "$site")" == "$new_site" && -z "$(trim "$name")" && -z "$(trim "$target")" ]]; then
+        if [[ "$csv_site" == "$new_site" && -z "$csv_name" && -z "$csv_target" ]]; then
             continue
         fi
 
-        if (( moved == 0 )) && [[ "$(trim "$site")" == "$current_site" && "$(trim "$name")" == "$target_name" && "$(trim "$target")" == "$target_addr" ]]; then
-            printf '%s,%s,%s,%s,%s\n' "$new_site" "$(trim "$name")" "$(trim "$target")" "$(trim "$key")" "$fav" >> "$tmp_file"
+        if (( moved == 0 )) && [[ "$csv_site" == "$current_site" && "$csv_name" == "$target_name" && "$csv_target" == "$target_addr" ]]; then
+            printf '%s,%s,%s,%s,%s\n' "$new_site" "$csv_name" "$csv_target" "$csv_key" "$csv_fav" >> "$TMP_FILE"
             moved=1
         else
-            [[ "$(trim "$site")" == "$current_site" ]] && ((remaining_in_old++))
-            printf '%s\n' "$line" >> "$tmp_file"
+            if [[ "$csv_site" == "$current_site" && -n "$csv_name" && -n "$csv_target" ]]; then
+                ((++remaining_in_old))
+            fi
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
         fi
     done < "$DATA_FILE"
 
     if (( remaining_in_old == 0 )); then
-        printf '%s,,,,0\n' "$current_site" >> "$tmp_file"
+        printf '%s,,,,0\n' "$current_site" >> "$TMP_FILE"
     fi
 
-    mv "$tmp_file" "$DATA_FILE"
+    _commit_csv_write
 }
 
 add_site_record() {
@@ -342,41 +352,41 @@ add_site_record() {
 rename_site_record() {
     local old_site="$1"
     local new_site="$2"
-    local tmp_file="${DATA_FILE}.tmp.$$"
-    local line site name target key fav
+    _begin_csv_write
+    local line
 
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        if [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]]; then
-            printf '%s\n' "$line" >> "$tmp_file"
+        if ! _parse_csv_line "$line"; then
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
             continue
         fi
-        IFS=',' read -r site name target key fav <<< "$line"
-        if [[ "$(trim "$site")" == "$old_site" ]]; then
-            printf '%s,%s,%s,%s,%s\n' "$new_site" "$(trim "$name")" "$(trim "$target")" "$(trim "$key")" "$(trim "$fav")" >> "$tmp_file"
+        # Avoid leaving empty placeholder when merging into an existing site
+        if [[ "$csv_site" == "$new_site" && -z "$csv_name" && -z "$csv_target" ]]; then
+            continue
+        fi
+        if [[ "$csv_site" == "$old_site" ]]; then
+            printf '%s,%s,%s,%s,%s\n' "$new_site" "$csv_name" "$csv_target" "$csv_key" "$csv_fav" >> "$TMP_FILE"
         else
-            printf '%s\n' "$line" >> "$tmp_file"
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
         fi
     done < "$DATA_FILE"
 
-    mv "$tmp_file" "$DATA_FILE"
+    _commit_csv_write
 }
 
 delete_site_record() {
     local target_site="$1"
-    local tmp_file="${DATA_FILE}.tmp.$$"
-    local line site name target key fav
+    _begin_csv_write
+    local line
 
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line//$'\r'/}"
-        if [[ -z "$(trim "$line")" || "$line" =~ ^[[:space:]]*# ]]; then
-            printf '%s\n' "$line" >> "$tmp_file"
+        if ! _parse_csv_line "$line"; then
+            printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
             continue
         fi
-        IFS=',' read -r site name target key fav <<< "$line"
-        [[ "$(trim "$site")" == "$target_site" ]] && continue
-        printf '%s\n' "$line" >> "$tmp_file"
+        [[ "$csv_site" == "$target_site" ]] && continue
+        printf '%s\n' "${line//$'\r'/}" >> "$TMP_FILE"
     done < "$DATA_FILE"
 
-    mv "$tmp_file" "$DATA_FILE"
+    _commit_csv_write
 }
