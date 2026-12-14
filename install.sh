@@ -313,7 +313,7 @@ sshd_effective_config_is_correct() {
         "permituserenvironment no"; do
         if ! grep -Fqx -- "$directive" <<< "$effective"; then
             warn "sshd does not apply the expected setting: $directive"
-            warn "Check that $SSHD_CONFIG includes $SSHD_DROPIN_DIR/*.conf before any conflicting Match block."
+            warn "Check $SSHD_CONFIG and $SSHD_DROPIN_DIR/*.conf for overriding global or Match directives."
             return 1
         fi
     done
@@ -425,6 +425,7 @@ install_sshd_config() {
         had_config=1
     fi
 
+    # Note: PermitUserEnvironment is global-only in OpenSSH (defaults to no) and is checked via sshd -T.
     cat > "$temp_file" <<EOF_CONFIG
 ${CONFIG_MARKER}; local changes will be replaced by install.sh.
 Match User ${GATEWAY_USER}
@@ -439,7 +440,6 @@ Match User ${GATEWAY_USER}
     AllowAgentForwarding no
     PermitTunnel no
     PermitUserRC no
-    PermitUserEnvironment no
 Match all
 EOF_CONFIG
     chown root:root "$temp_file"
@@ -518,6 +518,8 @@ reload_sshd() {
 
 CONFIG_UPDATED=0
 SSHD_BIN=""
+SSHD_DROPIN_STATUS="skipped"
+SSHD_RELOAD_STATUS="not_needed"
 
 if confirm "Prepare bridge account '$GATEWAY_USER' (create it if missing and ensure it can run commands)?"; then
     prepare_account
@@ -554,7 +556,12 @@ else
 fi
 
 if confirm "Install/update the sshd ForceCommand drop-in for '$GATEWAY_USER'?"; then
-    install_sshd_config || warn "SSH drop-in was not installed. Review the message above; no daemon reload was attempted."
+    if install_sshd_config; then
+        SSHD_DROPIN_STATUS="installed"
+    else
+        SSHD_DROPIN_STATUS="failed"
+        warn "SSH drop-in was not installed. Review the message above; no daemon reload was attempted."
+    fi
 else
     info "Skipped sshd configuration."
 fi
@@ -562,28 +569,75 @@ fi
 if (( CONFIG_UPDATED )); then
     if confirm "Reload the SSH daemon now?"; then
         if reload_sshd; then
+            SSHD_RELOAD_STATUS="reloaded"
             rm -f -- "${PENDING_DIR}/ssh-reload-pending-${GATEWAY_USER}"
             rmdir --ignore-fail-on-non-empty -- "$PENDING_DIR" 2>/dev/null || true
         else
+            SSHD_RELOAD_STATUS="pending"
             warn "The configuration is installed and validated, but the running daemon was not reloaded."
         fi
     else
+        SSHD_RELOAD_STATUS="pending"
         warn "The running daemon has not been reloaded. Apply it manually when ready."
     fi
 fi
 
-log "Installation flow finished."
-printf 'Bridge user:  %s\nMenu command: %s/ssh-menu.sh\nSSH drop-in:  %s/9-%s.conf\nData file:    %s/hosts.csv\n' \
-    "$GATEWAY_USER" "$APP_DIR" "$SSHD_DROPIN_DIR" "$GATEWAY_USER" "$DATA_DIR"
+HOST_DISPLAY="$(hostname -f 2>/dev/null || hostname 2>/dev/null || printf '<bridge-host>')"
+DROPIN_PATH="${SSHD_DROPIN_DIR}/9-${GATEWAY_USER}.conf"
+
+log "Installation summary"
+printf '  Bridge user:  %s (home: %s)\n' "$GATEWAY_USER" "$USER_HOME"
+printf '  Menu runtime: %s/ssh-menu.sh\n' "$APP_DIR"
+printf '  Data storage: %s/hosts.csv\n' "$DATA_DIR"
+case "$SSHD_DROPIN_STATUS" in
+    installed)
+        printf '  SSH drop-in:  %s (validated; daemon: %s)\n' "$DROPIN_PATH" "$SSHD_RELOAD_STATUS"
+        ;;
+    failed)
+        printf '  SSH drop-in:  NOT INSTALLED (%s rolled back due to validation error)\n' "$DROPIN_PATH"
+        ;;
+    skipped)
+        printf '  SSH drop-in:  SKIPPED (not configured by installer)\n'
+        ;;
+esac
 
 if [[ -f "$USER_HOME/.ssh/id_ed25519.pub" ]]; then
-    printf '\nOutbound public key for %s (add to target hosts'\'' ~/.ssh/authorized_keys):\n' "$GATEWAY_USER"
+    printf '\nOutbound public key for %s:\n' "$GATEWAY_USER"
     cat -- "$USER_HOME/.ssh/id_ed25519.pub"
 fi
 
-if (( EXISTING_KEYS_COUNT > 0 )); then
-    printf '\nIncoming client access: %d public key(s) already present in %s/.ssh/authorized_keys.\n' \
-        "$EXISTING_KEYS_COUNT" "$USER_HOME"
-else
-    printf '\nAdd your client public key to %s/.ssh/authorized_keys before connecting.\n' "$USER_HOME"
+printf '\nNext steps:\n'
+step_num=1
+
+if [[ "$SSHD_DROPIN_STATUS" == "failed" ]]; then
+    printf '  %d. Fix the OpenSSH configuration issue shown above and re-run:\n     sudo %s/install.sh\n' \
+        "$step_num" "$SCRIPT_DIR"
+    ((++step_num))
+elif [[ "$SSHD_DROPIN_STATUS" == "skipped" ]]; then
+    printf '  %d. Re-run sudo %s/install.sh and accept sshd configuration so %s launches the menu on SSH login.\n' \
+        "$step_num" "$SCRIPT_DIR" "$GATEWAY_USER"
+    ((++step_num))
+elif [[ "$SSHD_RELOAD_STATUS" == "pending" ]]; then
+    printf '  %d. Reload the SSH daemon to activate the new drop-in:\n     sudo systemctl reload sshd   # or: sudo systemctl reload ssh\n' \
+        "$step_num"
+    ((++step_num))
 fi
+
+if (( EXISTING_KEYS_COUNT == 0 )); then
+    printf '  %d. Authorize your client device by adding its public key to:\n     %s/.ssh/authorized_keys\n' \
+        "$step_num" "$USER_HOME"
+    ((++step_num))
+else
+    printf '  %d. Client access is ready (%d key(s) in %s/.ssh/authorized_keys).\n' \
+        "$step_num" "$EXISTING_KEYS_COUNT" "$USER_HOME"
+    ((++step_num))
+fi
+
+if [[ -f "$USER_HOME/.ssh/id_ed25519.pub" ]]; then
+    printf '  %d. Copy the outbound public key above to target servers'\'' ~/.ssh/authorized_keys\n     (or press [A] / [K] inside the Border menu to run ssh-copy-id automatically).\n' \
+        "$step_num"
+    ((++step_num))
+fi
+
+printf '  %d. Connect from your client machine to open the Border menu:\n     ssh %s@%s\n' \
+    "$step_num" "$GATEWAY_USER" "$HOST_DISPLAY"
