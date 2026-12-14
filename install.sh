@@ -196,7 +196,7 @@ prepare_ssh_directory() {
 
 write_version_metadata() {
     local target_dir="$1"
-    local branch="" version="" commit="" remote_url=""
+    local branch="" version="" commit="" remote_name="" remote_url=""
 
     _git_safe() {
         git -c safe.directory="$SCRIPT_DIR" -c safe.directory='*' -C "$SCRIPT_DIR" "$@"
@@ -208,7 +208,15 @@ write_version_metadata() {
         version="$(_git_safe describe --tags --exact-match HEAD 2>/dev/null \
             || _git_safe describe --tags --abbrev=7 HEAD 2>/dev/null \
             || printf '%s' "$commit")"
-        remote_url="$(_git_safe remote get-url origin 2>/dev/null || true)"
+        if [ "$branch" != "detached" ]; then
+            remote_name="$(_git_safe config "branch.${branch}.remote" 2>/dev/null || true)"
+        fi
+        if [ -z "$remote_name" ]; then
+            remote_name="$(_git_safe remote 2>/dev/null | grep -m1 '^origin$' || _git_safe remote 2>/dev/null | head -n 1 || true)"
+        fi
+        if [ -n "$remote_name" ]; then
+            remote_url="$(_git_safe remote get-url "$remote_name" 2>/dev/null || true)"
+        fi
     fi
 
     cat > "$target_dir/.border-version" <<EOF_VER
