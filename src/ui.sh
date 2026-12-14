@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+LAST_BOTTOM_ROWS=4
+
 # Build display arrays for the current terminal height.
 # - Entries mode:
 #     * Fits on 1 screen  -> pure alphabetical, favorites stay in place as "(1) Name", others "(-) Name"
@@ -68,12 +70,73 @@ build_display_items() {
     fi
 }
 
-# Render bottom tab bar with info line (reusable across menus and submenus)
+# Pack "KEY|Label" items into full-width justified rows stored in bottom_hint_lines
+build_bottom_hint_lines() {
+    local cols="$1"
+    shift
+    bottom_hint_lines=()
+
+    local inner_width=$((cols - 2))
+    (( inner_width < 10 )) && inner_width=10
+
+    local -a row_keys=() row_labels=()
+    local row_sum=0 row_count=0
+    local spec key label w
+
+    _flush_hint_row() {
+        (( row_count == 0 )) && return 0
+        local out=" "
+        if (( row_count == 1 )); then
+            out+="${C_REV} ${row_keys[0]} ${C_RESET} ${row_labels[0]}"
+        else
+            local extra=$((inner_width - row_sum))
+            (( extra < row_count - 1 )) && extra=$((row_count - 1))
+            local base_gap=$((extra / (row_count - 1)))
+            local rem=$((extra % (row_count - 1)))
+            local gap_str
+            printf -v gap_str '%*s' "$base_gap" ''
+
+            local j
+            for ((j = 0; j < row_count; j++)); do
+                out+="${C_REV} ${row_keys[$j]} ${C_RESET} ${row_labels[$j]}"
+                if (( j < row_count - 1 )); then
+                    out+="$gap_str"
+                    (( j < rem )) && out+=" "
+                fi
+            done
+        fi
+        bottom_hint_lines+=("$out")
+        row_keys=()
+        row_labels=()
+        row_sum=0
+        row_count=0
+    }
+
+    for spec in "$@"; do
+        key="${spec%%|*}"
+        label="${spec#*|}"
+        w=$(( ${#key} + ${#label} + 3 ))
+
+        if (( row_count > 0 && row_sum + row_count * 2 + w > inner_width )); then
+            _flush_hint_row
+        fi
+
+        row_keys+=("$key")
+        row_labels+=("$label")
+        (( row_sum += w ))
+        (( ++row_count ))
+    done
+
+    _flush_hint_row
+}
+
+# Render bottom bar with bordered info row and full-width justified hint rows
 render_bottom_bar() {
     local cols="$1"
     local info_text="$2"
-    local tab_line_1="$3"
-    local tab_line_2="$4"
+    shift 2
+
+    build_bottom_hint_lines "$cols" "$@"
 
     local sep
     printf -v sep '%*s' "$cols" ''
@@ -81,26 +144,39 @@ render_bottom_bar() {
 
     print_line "${C_DIM}${sep}${C_RESET}"
     print_line " ${C_CYAN}ℹ${C_RESET} ${info_text}"
-    print_line " ${tab_line_1}"
-    if [[ -n "$tab_line_2" ]]; then
-        print_last_line " ${tab_line_2}"
-    else
-        print_last_line ""
-    fi
+    print_line "${C_DIM}${sep}${C_RESET}"
+
+    local n=${#bottom_hint_lines[@]}
+    local i
+    for ((i = 0; i < n; i++)); do
+        if (( i == n - 1 )); then
+            print_last_line "${bottom_hint_lines[$i]}"
+        else
+            print_line "${bottom_hint_lines[$i]}"
+        fi
+    done
+
+    LAST_BOTTOM_ROWS=$((3 + n))
 }
 
-# Inline confirmation prompt rendered inside the bottom tab bar
+# Inline confirmation prompt rendered inside the bottom bar
 prompt_bottom_confirm() {
     local question="$1"
     update_term_size
 
+    local -a confirm_hints=("Y / Enter|Confirm" "N / Esc|Cancel")
+    build_bottom_hint_lines "$TERM_COLS" "${confirm_hints[@]}"
+    local confirm_rows=$((3 + ${#bottom_hint_lines[@]}))
+    local clear_rows=$LAST_BOTTOM_ROWS
+    (( confirm_rows > clear_rows )) && clear_rows=$confirm_rows
+
     printf '\e[?7l'
-    tput cup $((TERM_ROWS - 4)) 0
-    render_bottom_bar \
-        "$TERM_COLS" \
-        "${C_YELLOW}${question}${C_RESET}" \
-        "${C_REV} Y / Enter ${C_RESET} Confirm   ${C_REV} N / Esc ${C_RESET} Cancel" \
-        ""
+    tput cup $((TERM_ROWS - clear_rows)) 0
+    local i
+    for ((i = confirm_rows; i < clear_rows; i++)); do
+        print_line ""
+    done
+    render_bottom_bar "$TERM_COLS" "${C_YELLOW}${question}${C_RESET}" "${confirm_hints[@]}"
     printf '\e[?7h'
 
     local key seq
@@ -129,7 +205,7 @@ run_menu() {
     local selected="${4:-0}"
 
     local scroll_offset=0
-    local key seq rows cols avail_rows total_disp
+    local key seq rows cols avail_rows total_disp bottom_rows
     local prev_rows=0 prev_cols=0
 
     clear
@@ -146,8 +222,25 @@ run_menu() {
             prev_cols=$cols
         fi
 
-        # Reserve 2 lines for header + 4 lines for bottom info/tab bar
-        avail_rows=$((rows - 6))
+        # Prepare Bottom Tab Submenus per mode
+        local -a mode_hints=()
+        case "$mode" in
+            entries)
+                mode_hints=("1-9|Fav Connect" "F|Un/Fav" "E|Edit" "R|Remove" "A|Add" "M|Move" "K|Copy Key" "C|Custom" "Esc|Sites")
+                ;;
+            sites)
+                mode_hints=("Enter|Open Site" "E|Rename" "R|Remove" "A|Add Site" "C|Custom SSH" "Esc|Exit")
+                ;;
+            picker)
+                mode_hints=("Enter|Select Site" "A|+ New Site" "Esc|Cancel")
+                ;;
+        esac
+
+        build_bottom_hint_lines "$cols" "${mode_hints[@]}"
+        bottom_rows=$((3 + ${#bottom_hint_lines[@]}))
+
+        # Reserve 2 lines for header + dynamic bottom info/tab bar
+        avail_rows=$((rows - 2 - bottom_rows))
         (( avail_rows < 3 )) && avail_rows=3
 
         build_display_items "$mode" "$avail_rows"
@@ -189,7 +282,7 @@ run_menu() {
         for ((row_idx = 0; row_idx < avail_rows; row_idx++)); do
             item_idx=$((scroll_offset + row_idx))
             if (( total_disp == 0 && row_idx == 0 )); then
-                print_line "   ${C_DIM}(empty — press F4 to add)${C_RESET}"
+                print_line "   ${C_DIM}(empty — press A to add)${C_RESET}"
             elif (( item_idx < total_disp )); then
                 if [[ "${disp_payloads[$item_idx]}" == "SEP" ]]; then
                     print_line "   ${C_DIM}${disp_texts[$item_idx]}${C_RESET}"
@@ -213,24 +306,7 @@ run_menu() {
             info_line="${C_DIM}No items selected${C_RESET}"
         fi
 
-        # Prepare Bottom Tab Submenus per mode
-        local tabs_1="" tabs_2=""
-        case "$mode" in
-            entries)
-                tabs_1="${C_REV} 1-9 ${C_RESET} Fav Connect  ${C_REV} F1 ${C_RESET} Un/Fav  ${C_REV} F2 ${C_RESET} Edit  ${C_REV} F3 ${C_RESET} Remove  ${C_REV} F4 ${C_RESET} Add"
-                tabs_2="${C_REV} F5 ${C_RESET} Move Site   ${C_REV} F6 ${C_RESET} Copy Key  ${C_REV} F7 ${C_RESET} Custom  ${C_REV} Esc ${C_RESET} Sites"
-                ;;
-            sites)
-                tabs_1="${C_REV} Enter ${C_RESET} Open Site  ${C_REV} F2 ${C_RESET} Rename  ${C_REV} F3 ${C_RESET} Remove  ${C_REV} F4 ${C_RESET} Add Site"
-                tabs_2="${C_REV} F7 ${C_RESET} Custom SSH   ${C_REV} Esc ${C_RESET} Exit"
-                ;;
-            picker)
-                tabs_1="${C_REV} Enter ${C_RESET} Select Target Site  ${C_REV} F4 ${C_RESET} + New Site  ${C_REV} Esc ${C_RESET} Cancel"
-                tabs_2=""
-                ;;
-        esac
-
-        render_bottom_bar "$cols" "$info_line" "$tabs_1" "$tabs_2"
+        render_bottom_bar "$cols" "$info_line" "${mode_hints[@]}"
         printf '\e[?7h'
 
         # Read user input
@@ -295,30 +371,7 @@ run_menu() {
                         [[ "${disp_payloads[$selected]}" == "SEP" ]] && ((selected--))
                     fi
                     ;;
-                '[D') # Left arrow -> Back
-                    if [[ "$allow_back" == "1" ]]; then
-                        tput cnorm
-                        MENU_RESULT="BACK"
-                        MENU_CURSOR=$selected
-                        return 0
-                    fi
-                    ;;
-                'OP'|'[11~') # F1 -> Un/Favorite
-                    if [[ "$mode" == "entries" && $total_disp -gt 0 ]]; then
-                        MENU_RESULT="ACT_FAV:${disp_payloads[$selected]}"
-                        MENU_CURSOR=$selected
-                        return 0
-                    fi
-                    ;;
-                'OQ'|'[12~') # F2 -> Edit / Rename
-                    if [[ "$mode" != "picker" && $total_disp -gt 0 ]]; then
-                        tput cnorm
-                        MENU_RESULT="ACT_EDIT:${disp_payloads[$selected]}"
-                        MENU_CURSOR=$selected
-                        return 0
-                    fi
-                    ;;
-                'OR'|'[13~') # F3 -> Remove
+                '[3~') # Delete -> Remove
                     if [[ "$mode" != "picker" && $total_disp -gt 0 ]]; then
                         tput cnorm
                         MENU_RESULT="ACT_REMOVE:${disp_payloads[$selected]}"
@@ -326,32 +379,10 @@ run_menu() {
                         return 0
                     fi
                     ;;
-                'OS'|'[14~') # F4 -> Add
-                    tput cnorm
-                    MENU_RESULT="ACT_ADD"
-                    MENU_CURSOR=$selected
-                    return 0
-                    ;;
-                '[15~') # F5 -> Move to other Site
-                    if [[ "$mode" == "entries" && $total_disp -gt 0 ]]; then
+                '[D') # Left arrow -> Back
+                    if [[ "$allow_back" == "1" ]]; then
                         tput cnorm
-                        MENU_RESULT="ACT_MOVE:${disp_payloads[$selected]}"
-                        MENU_CURSOR=$selected
-                        return 0
-                    fi
-                    ;;
-                '[17~') # F6 -> Copy SSH Key
-                    if [[ "$mode" == "entries" && $total_disp -gt 0 ]]; then
-                        tput cnorm
-                        MENU_RESULT="ACT_COPY:${disp_payloads[$selected]}"
-                        MENU_CURSOR=$selected
-                        return 0
-                    fi
-                    ;;
-                '[18~') # F7 -> Custom SSH
-                    if [[ "$mode" != "picker" ]]; then
-                        tput cnorm
-                        MENU_RESULT="ACT_CUSTOM"
+                        MENU_RESULT="BACK"
                         MENU_CURSOR=$selected
                         return 0
                     fi
@@ -379,36 +410,53 @@ run_menu() {
                 fi
             fi
 
-        # Ctrl key fallbacks for terminals that intercept F-keys
-        elif [[ "$key" == $'\x06' && "$mode" == "entries" && $total_disp -gt 0 ]]; then # Ctrl+F
-            MENU_RESULT="ACT_FAV:${disp_payloads[$selected]}"
-            MENU_CURSOR=$selected
-            return 0
-        elif [[ "$key" == $'\x05' && "$mode" != "picker" && $total_disp -gt 0 ]]; then # Ctrl+E
-            tput cnorm
-            MENU_RESULT="ACT_EDIT:${disp_payloads[$selected]}"
-            MENU_CURSOR=$selected
-            return 0
-        elif [[ "$key" == $'\x12' && "$mode" != "picker" && $total_disp -gt 0 ]]; then # Ctrl+R
-            tput cnorm
-            MENU_RESULT="ACT_REMOVE:${disp_payloads[$selected]}"
-            MENU_CURSOR=$selected
-            return 0
-        elif [[ "$key" == $'\x01' ]]; then # Ctrl+A
+        # Mnemonic letter hotkeys (case-insensitive)
+        elif [[ "$key" == "f" || "$key" == "F" ]]; then
+            if [[ "$mode" == "entries" && $total_disp -gt 0 ]]; then
+                MENU_RESULT="ACT_FAV:${disp_payloads[$selected]}"
+                MENU_CURSOR=$selected
+                return 0
+            fi
+        elif [[ "$key" == "e" || "$key" == "E" ]]; then
+            if [[ "$mode" != "picker" && $total_disp -gt 0 ]]; then
+                tput cnorm
+                MENU_RESULT="ACT_EDIT:${disp_payloads[$selected]}"
+                MENU_CURSOR=$selected
+                return 0
+            fi
+        elif [[ "$key" == "r" || "$key" == "R" ]]; then
+            if [[ "$mode" != "picker" && $total_disp -gt 0 ]]; then
+                tput cnorm
+                MENU_RESULT="ACT_REMOVE:${disp_payloads[$selected]}"
+                MENU_CURSOR=$selected
+                return 0
+            fi
+        elif [[ "$key" == "a" || "$key" == "A" ]]; then
             tput cnorm
             MENU_RESULT="ACT_ADD"
             MENU_CURSOR=$selected
             return 0
-        elif [[ "$key" == $'\x14' && "$mode" == "entries" && $total_disp -gt 0 ]]; then # Ctrl+T (Move)
-            tput cnorm
-            MENU_RESULT="ACT_MOVE:${disp_payloads[$selected]}"
-            MENU_CURSOR=$selected
-            return 0
-        elif [[ "$key" == $'\x0b' && "$mode" == "entries" && $total_disp -gt 0 ]]; then # Ctrl+K (Copy Key)
-            tput cnorm
-            MENU_RESULT="ACT_COPY:${disp_payloads[$selected]}"
-            MENU_CURSOR=$selected
-            return 0
+        elif [[ "$key" == "m" || "$key" == "M" ]]; then
+            if [[ "$mode" == "entries" && $total_disp -gt 0 ]]; then
+                tput cnorm
+                MENU_RESULT="ACT_MOVE:${disp_payloads[$selected]}"
+                MENU_CURSOR=$selected
+                return 0
+            fi
+        elif [[ "$key" == "k" || "$key" == "K" ]]; then
+            if [[ "$mode" == "entries" && $total_disp -gt 0 ]]; then
+                tput cnorm
+                MENU_RESULT="ACT_COPY:${disp_payloads[$selected]}"
+                MENU_CURSOR=$selected
+                return 0
+            fi
+        elif [[ "$key" == "c" || "$key" == "C" ]]; then
+            if [[ "$mode" != "picker" ]]; then
+                tput cnorm
+                MENU_RESULT="ACT_CUSTOM"
+                MENU_CURSOR=$selected
+                return 0
+            fi
 
         # Enter -> Select highlighted item
         elif [[ -z "$key" ]]; then
