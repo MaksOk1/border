@@ -62,6 +62,8 @@ GATEWAY_USER="${USER_INPUT:-$DEFAULT_USER}"
 
 USER_HOME=""
 USER_GROUP=""
+EXISTING_KEYS_COUNT=0
+
 load_account() {
     local passwd_entry target_uid
     passwd_entry="$(getent passwd "$GATEWAY_USER" || true)"
@@ -91,6 +93,7 @@ set_random_password_hash() {
 }
 
 prepare_account() {
+    local account_existed=0
     if ! getent passwd "$GATEWAY_USER" >/dev/null; then
         confirm "Create bridge user '$GATEWAY_USER' with home directory and /bin/bash shell?" || die "A bridge account is required to continue."
         command -v useradd >/dev/null || die "useradd is not installed."
@@ -99,6 +102,7 @@ prepare_account() {
         log "Created user '$GATEWAY_USER'."
         set_random_password_hash
     else
+        account_existed=1
         info "User '$GATEWAY_USER' already exists."
     fi
 
@@ -114,12 +118,28 @@ prepare_account() {
     if [[ ! -d "$USER_HOME" ]]; then
         confirm "Create missing home directory '$USER_HOME'?" || die "The bridge user's home directory is required."
         install -d -o "$GATEWAY_USER" -g "$USER_GROUP" -m 0750 "$USER_HOME"
+    elif [[ ! -L "$USER_HOME" ]]; then
+        local home_owner home_mode
+        home_owner="$(stat -c '%U' "$USER_HOME" 2>/dev/null || true)"
+        home_mode="$(stat -c '%a' "$USER_HOME" 2>/dev/null || true)"
+        if [[ "$home_owner" != "$GATEWAY_USER" && "$home_owner" != "root" ]]; then
+            warn "Home directory '$USER_HOME' is owned by '$home_owner'; OpenSSH StrictModes may reject SSH keys."
+        elif [[ -n "$home_mode" ]] && (( (8#$home_mode & 8#022) != 0 )); then
+            if confirm "Home directory '$USER_HOME' is group/world-writable ($home_mode), which breaks OpenSSH StrictModes. Tighten permissions (chmod go-w)?"; then
+                chmod go-w -- "$USER_HOME"
+                log "Removed group/other write permissions on $USER_HOME."
+            fi
+        fi
     fi
 
     password_state="$(passwd -S "$GATEWAY_USER" 2>/dev/null | awk '{print $2}' || true)"
     if [[ "$password_state" == "L" || "$password_state" == "LK" ]]; then
         confirm "The account is password-locked. Set a random unknown password hash so SSH public-key authentication can work?" || die "A locked account may be rejected by sshd even for public keys."
         set_random_password_hash
+    elif (( account_existed == 1 )) && [[ "$password_state" == "P" || "$password_state" == "PS" ]]; then
+        if confirm_no_default "Existing user '$GATEWAY_USER' has a usable password set. Replace it with a random unknown hash so password login is disabled everywhere?"; then
+            set_random_password_hash
+        fi
     fi
 }
 
@@ -141,7 +161,14 @@ prepare_ssh_directory() {
         chown "$GATEWAY_USER:$USER_GROUP" "$authorized_keys"
         chmod 0600 "$authorized_keys"
     fi
-    log "Prepared incoming public-key file: $authorized_keys"
+
+    EXISTING_KEYS_COUNT="$(grep -cve '^[[:space:]]*\(#\|$\)' "$authorized_keys" 2>/dev/null || true)"
+    [[ "$EXISTING_KEYS_COUNT" =~ ^[0-9]+$ ]] || EXISTING_KEYS_COUNT=0
+    if (( EXISTING_KEYS_COUNT > 0 )); then
+        log "Prepared incoming public-key file: $authorized_keys ($EXISTING_KEYS_COUNT existing key(s) preserved)"
+    else
+        log "Prepared incoming public-key file: $authorized_keys"
+    fi
 
     [[ ! -L "$user_key" && ! -L "$pub_key" ]] || die "SSH key path in $ssh_dir is a symlink; refusing to change it."
     if [[ ! -f "$user_key" ]]; then
@@ -229,14 +256,48 @@ prepare_data_dir() {
     log "Data directory is writable only by $GATEWAY_USER: $DATA_DIR"
 }
 
+warn_existing_sshd_conflicts() {
+    local target_dropin="$1"
+    local -a files_to_scan=("$SSHD_CONFIG")
+    local -a found_conflicts=()
+    local f
+
+    if [[ -d "$SSHD_DROPIN_DIR" ]]; then
+        shopt -s nullglob
+        for f in "$SSHD_DROPIN_DIR"/*.conf; do
+            [[ "$f" == "$target_dropin" ]] && continue
+            files_to_scan+=("$f")
+        done
+        shopt -u nullglob
+    fi
+
+    if ! grep -Eiq '^[[:space:]]*Include[[:space:]]+.*sshd_config\.d' "$SSHD_CONFIG"; then
+        warn "$SSHD_CONFIG does not appear to include $SSHD_DROPIN_DIR/*.conf; drop-in settings may be ignored."
+    fi
+
+    for f in "${files_to_scan[@]}"; do
+        [[ -f "$f" ]] || continue
+        if grep -Eiq "^[[:space:]]*Match[[:space:]].*\b${GATEWAY_USER}\b|^[[:space:]]*(AllowUsers|DenyUsers|AllowGroups|DenyGroups)[[:space:]]" "$f"; then
+            found_conflicts+=("$f")
+        fi
+    done
+
+    if (( ${#found_conflicts[@]} > 0 )); then
+        warn "Found existing user/access rules in OpenSSH configuration:"
+        printf '  - %s\n' "${found_conflicts[@]}" >&2
+        warn "OpenSSH applies the first matching rule; Border will verify the effective configuration after writing."
+    fi
+}
+
 sshd_effective_config_is_correct() {
-    local effective directive
+    local effective directive line tokens token user_pat allowed user_groups grp
     local context="user=${GATEWAY_USER},host=localhost,addr=127.0.0.1"
     if ! effective="$("$SSHD_BIN" -T -f "$SSHD_CONFIG" -C "$context" 2>&1)"; then
         warn "Could not evaluate the effective sshd configuration:"
         warn "$effective"
         return 1
     fi
+
     for directive in \
         "forcecommand ${APP_DIR}/ssh-menu.sh" \
         "pubkeyauthentication yes" \
@@ -252,10 +313,73 @@ sshd_effective_config_is_correct() {
         "permituserenvironment no"; do
         if ! grep -Fqx -- "$directive" <<< "$effective"; then
             warn "sshd does not apply the expected setting: $directive"
-            warn "Check that $SSHD_CONFIG includes $SSHD_DROPIN_DIR/*.conf before any Match block."
+            warn "Check that $SSHD_CONFIG includes $SSHD_DROPIN_DIR/*.conf before any conflicting Match block."
             return 1
         fi
     done
+
+    # Check effective AllowUsers / DenyUsers / AllowGroups / DenyGroups rules
+    line="$(grep -E '^denyusers ' <<< "$effective" || true)"
+    if [[ -n "$line" ]]; then
+        read -r _ tokens <<< "$line"
+        for token in $tokens; do
+            user_pat="${token%%@*}"
+            if [[ "$GATEWAY_USER" == $user_pat ]]; then
+                warn "Effective sshd DenyUsers rule ($token) blocks '$GATEWAY_USER'."
+                return 1
+            fi
+        done
+    fi
+
+    line="$(grep -E '^allowusers ' <<< "$effective" || true)"
+    if [[ -n "$line" ]]; then
+        allowed=0
+        read -r _ tokens <<< "$line"
+        for token in $tokens; do
+            user_pat="${token%%@*}"
+            if [[ "$GATEWAY_USER" == $user_pat ]]; then
+                allowed=1
+                break
+            fi
+        done
+        if (( allowed == 0 )); then
+            warn "Effective sshd AllowUsers rule ($tokens) does not include '$GATEWAY_USER'."
+            return 1
+        fi
+    fi
+
+    user_groups="$(id -Gn "$GATEWAY_USER" 2>/dev/null || true)"
+    line="$(grep -E '^denygroups ' <<< "$effective" || true)"
+    if [[ -n "$line" ]]; then
+        read -r _ tokens <<< "$line"
+        for token in $tokens; do
+            for grp in $user_groups; do
+                if [[ "$grp" == $token ]]; then
+                    warn "Effective sshd DenyGroups rule ($token) blocks '$GATEWAY_USER'."
+                    return 1
+                fi
+            done
+        done
+    fi
+
+    line="$(grep -E '^allowgroups ' <<< "$effective" || true)"
+    if [[ -n "$line" ]]; then
+        allowed=0
+        read -r _ tokens <<< "$line"
+        for token in $tokens; do
+            for grp in $user_groups; do
+                if [[ "$grp" == $token ]]; then
+                    allowed=1
+                    break 2
+                fi
+            done
+        done
+        if (( allowed == 0 )); then
+            warn "Effective sshd AllowGroups rule ($tokens) does not match any group of '$GATEWAY_USER'."
+            return 1
+        fi
+    fi
+
     return 0
 }
 
@@ -266,25 +390,31 @@ install_sshd_config() {
     SSHD_BIN="$(command -v sshd || true)"
     [[ -n "$SSHD_BIN" ]] || { warn "sshd is not installed or not in PATH."; return 1; }
 
+    config_file="$SSHD_DROPIN_DIR/9-${GATEWAY_USER}.conf"
+    backup_file="${config_file}.border-backup"
+
+    warn_existing_sshd_conflicts "$config_file"
+
     if [[ ! -d "$SSHD_DROPIN_DIR" ]]; then
         confirm "Create OpenSSH drop-in directory '$SSHD_DROPIN_DIR'?" || return 1
         install -d -o root -g root -m 0755 "$SSHD_DROPIN_DIR"
     fi
 
-    config_file="$SSHD_DROPIN_DIR/9-${GATEWAY_USER}.conf"
-    backup_file="${config_file}.border-backup"
-
     [[ ! -L "$config_file" && ! -L "$backup_file" ]] || { warn "Refusing to follow a symlink at the managed SSH config or backup path."; return 1; }
 
-    if [[ -e "$config_file" ]] && ! grep -Fq "$CONFIG_MARKER" "$config_file"; then
-        confirm "'$config_file' already exists and is not Border-managed. Back it up and replace it?" || return 1
-        if [[ -e "$backup_file" ]]; then
-            warn "A backup already exists at $backup_file; refusing to overwrite it. Move that backup first."
-            return 1
+    if [[ -e "$config_file" ]]; then
+        if grep -Fq "$CONFIG_MARKER" "$config_file"; then
+            info "Updating existing Border-managed drop-in: $config_file"
+        else
+            confirm "'$config_file' already exists and is not Border-managed. Back it up and replace it?" || return 1
+            if [[ -e "$backup_file" ]]; then
+                warn "A backup already exists at $backup_file; refusing to overwrite it. Move that backup first."
+                return 1
+            fi
+            cp -a -- "$config_file" "$backup_file"
+            backup_created=1
+            info "Original SSH configuration backed up to $backup_file"
         fi
-        cp -a -- "$config_file" "$backup_file"
-        backup_created=1
-        info "Original SSH configuration backed up to $backup_file"
     fi
 
     snapshot="$(mktemp)"
@@ -321,7 +451,7 @@ EOF_CONFIG
     elif sshd_effective_config_is_correct; then
         effective_ok=1
     else
-        warn "The drop-in was not included/applied; restoring the previous drop-in."
+        warn "The drop-in was not applied as expected; restoring the previous drop-in."
     fi
 
     if (( effective_ok == 0 )); then
@@ -410,6 +540,10 @@ fi
 if confirm "Prepare $USER_HOME/.ssh (authorized_keys and outbound keypair) with safe permissions?"; then
     prepare_ssh_directory
 else
+    if [[ -f "$USER_HOME/.ssh/authorized_keys" ]]; then
+        EXISTING_KEYS_COUNT="$(grep -cve '^[[:space:]]*\(#\|$\)' "$USER_HOME/.ssh/authorized_keys" 2>/dev/null || true)"
+        [[ "$EXISTING_KEYS_COUNT" =~ ^[0-9]+$ ]] || EXISTING_KEYS_COUNT=0
+    fi
     info "Skipped SSH key directory preparation. Add the public key manually and verify its permissions."
 fi
 
@@ -447,4 +581,9 @@ if [[ -f "$USER_HOME/.ssh/id_ed25519.pub" ]]; then
     cat -- "$USER_HOME/.ssh/id_ed25519.pub"
 fi
 
-printf '\nAdd your client public key to %s/.ssh/authorized_keys before connecting.\n' "$USER_HOME"
+if (( EXISTING_KEYS_COUNT > 0 )); then
+    printf '\nIncoming client access: %d public key(s) already present in %s/.ssh/authorized_keys.\n' \
+        "$EXISTING_KEYS_COUNT" "$USER_HOME"
+else
+    printf '\nAdd your client public key to %s/.ssh/authorized_keys before connecting.\n' "$USER_HOME"
+fi

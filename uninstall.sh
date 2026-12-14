@@ -157,14 +157,36 @@ else
     info "No Border sshd drop-in found for '$GATEWAY_USER'."
 fi
 
+# Handle orphaned backup if drop-in was already removed or edited without marker
+if (( CONFIG_CHANGED == 0 )) && [[ -f "$BACKUP_FILE" && ! -L "$BACKUP_FILE" ]]; then
+    if [[ ! -e "$CONFIG_FILE" ]]; then
+        if confirm "Found orphaned backup $BACKUP_FILE while $CONFIG_FILE is absent. Restore it?"; then
+            CONFIG_SNAPSHOT="$(mktemp)"
+            cp -a -- "$BACKUP_FILE" "$CONFIG_FILE"
+            CONFIG_CHANGED=1
+            log "Restored $CONFIG_FILE from $BACKUP_FILE"
+        elif confirm_no_default "Remove orphaned backup file $BACKUP_FILE?"; then
+            rm -f -- "$BACKUP_FILE"
+            log "Removed $BACKUP_FILE"
+        fi
+    elif confirm_no_default "Remove leftover backup file $BACKUP_FILE?"; then
+        rm -f -- "$BACKUP_FILE"
+        log "Removed $BACKUP_FILE"
+    fi
+fi
+
 if (( CONFIG_CHANGED || PENDING_EXISTED )); then
     SSHD_BIN="$(command -v sshd || true)"
     if [[ -z "$SSHD_BIN" || ! -f "$SSHD_CONFIG" ]] || ! "$SSHD_BIN" -t -f "$SSHD_CONFIG"; then
         warn "The resulting sshd configuration did not validate. The daemon was not reloaded."
         if (( CONFIG_CHANGED )); then
-            cp -a -- "$CONFIG_SNAPSHOT" "$CONFIG_FILE"
+            if [[ -s "$CONFIG_SNAPSHOT" ]]; then
+                cp -a -- "$CONFIG_SNAPSHOT" "$CONFIG_FILE"
+            else
+                rm -f -- "$CONFIG_FILE"
+            fi
             CONFIG_CHANGED=0
-            warn "Restored the pre-uninstall Border drop-in so the previously working configuration remains in place."
+            warn "Reverted the SSH drop-in change so the previously working configuration remains in place."
         fi
         RELOAD_OK=$(( PENDING_EXISTED ? 0 : 1 ))
     elif confirm "Reload the SSH daemon to apply/complete the removal?"; then
@@ -233,7 +255,9 @@ else
     if [[ -L "$DATA_DIR" ]]; then
         warn "$DATA_DIR is a symlink; refusing to remove it."
     elif [[ -d "$DATA_DIR" ]]; then
-        if confirm_no_default "Permanently delete stored hosts and data in $DATA_DIR?"; then
+        if command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$DATA_DIR"; then
+            warn "$DATA_DIR is a mountpoint; refusing to remove it recursively."
+        elif confirm_no_default "Permanently delete stored hosts and data in $DATA_DIR?"; then
             rm -rf -- "$DATA_DIR"
             log "Removed stored Border data."
         else
@@ -244,14 +268,19 @@ else
     if (( USER_EXISTS == 1 )); then
         if [[ -n "$USER_UID" ]] && (( USER_UID < 1000 )); then
             warn "Account '$GATEWAY_USER' has system UID $USER_UID; refusing to delete this account."
-        elif confirm_no_default "Delete the bridge account '$GATEWAY_USER'?"; then
-            if userdel "$GATEWAY_USER"; then
-                log "Deleted account '$GATEWAY_USER'."
-            else
-                warn "Could not delete '$GATEWAY_USER' (it may have active SSH sessions or running processes)."
-            fi
         else
-            info "Keeping bridge account '$GATEWAY_USER'."
+            if command -v pgrep >/dev/null 2>&1 && pgrep -u "$GATEWAY_USER" >/dev/null 2>&1; then
+                warn "User '$GATEWAY_USER' currently has active processes or SSH sessions running."
+            fi
+            if confirm_no_default "Delete the bridge account '$GATEWAY_USER'?"; then
+                if userdel "$GATEWAY_USER"; then
+                    log "Deleted account '$GATEWAY_USER'."
+                else
+                    warn "Could not delete '$GATEWAY_USER' (terminate active sessions/processes first)."
+                fi
+            else
+                info "Keeping bridge account '$GATEWAY_USER'."
+            fi
         fi
     else
         info "Bridge account '$GATEWAY_USER' does not exist."
