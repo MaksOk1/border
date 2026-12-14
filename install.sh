@@ -198,13 +198,17 @@ write_version_metadata() {
     local target_dir="$1"
     local branch="" version="" commit="" remote_url=""
 
-    if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        branch="$(git -C "$SCRIPT_DIR" symbolic-ref --short -q HEAD 2>/dev/null || printf 'detached')"
-        commit="$(git -C "$SCRIPT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
-        version="$(git -C "$SCRIPT_DIR" describe --tags --exact-match HEAD 2>/dev/null \
-            || git -C "$SCRIPT_DIR" describe --tags --abbrev=7 HEAD 2>/dev/null \
+    _git_safe() {
+        git -c safe.directory="$SCRIPT_DIR" -c safe.directory='*' -C "$SCRIPT_DIR" "$@"
+    }
+
+    if command -v git >/dev/null 2>&1 && _git_safe rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        branch="$(_git_safe symbolic-ref --short -q HEAD 2>/dev/null || printf 'detached')"
+        commit="$(_git_safe rev-parse --short=7 HEAD 2>/dev/null || true)"
+        version="$(_git_safe describe --tags --exact-match HEAD 2>/dev/null \
+            || _git_safe describe --tags --abbrev=7 HEAD 2>/dev/null \
             || printf '%s' "$commit")"
-        remote_url="$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null || true)"
+        remote_url="$(_git_safe remote get-url origin 2>/dev/null || true)"
     fi
 
     cat > "$target_dir/.border-version" <<EOF_VER
@@ -215,7 +219,6 @@ BORDER_REMOTE=${remote_url}
 EOF_VER
     chmod 0644 "$target_dir/.border-version"
 }
-
 
 install_runtime() {
     local stage old_dir backup_dir
