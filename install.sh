@@ -471,20 +471,28 @@ EOF_CONFIG
 }
 
 reload_sshd() {
-    local unit
+    local sock svc
     if command -v systemctl >/dev/null 2>&1; then
-        for unit in sshd.service ssh.service; do
-            if systemctl is-active --quiet "$unit" 2>/dev/null; then
-                if systemctl reload "$unit"; then
-                    log "Reloaded ${unit}."
+        for sock in sshd.socket ssh.socket; do
+            if systemctl is-active --quiet "$sock" 2>/dev/null; then
+                svc="${sock%.socket}.service"
+                if systemctl is-active --quiet "$svc" 2>/dev/null || systemctl is-failed --quiet "$svc" 2>/dev/null; then
+                    systemctl reset-failed "$svc" 2>/dev/null || true
+                    if systemctl restart "$svc"; then
+                        log "Restarted ${svc} under ${sock}."
+                        return 0
+                    fi
+                fi
+                if systemctl restart "$sock"; then
+                    log "Restarted ${sock} (new connections will use the updated sshd config)."
                     return 0
                 fi
             fi
         done
-        for unit in sshd.socket ssh.socket; do
-            if systemctl is-active --quiet "$unit" 2>/dev/null; then
-                if systemctl restart "$unit"; then
-                    log "Restarted ${unit} (new connections will use the updated sshd config)."
+        for svc in sshd.service ssh.service; do
+            if systemctl is-active --quiet "$svc" 2>/dev/null; then
+                if systemctl reload "$svc"; then
+                    log "Reloaded ${svc}."
                     return 0
                 fi
             fi
