@@ -51,6 +51,33 @@ GATEWAY_USER="${USER_INPUT:-$DEFAULT_USER}"
 (( ${#GATEWAY_USER} <= 32 )) || die "Username must be 32 characters or fewer."
 [[ "$GATEWAY_USER" != "root" ]] || die "Refusing to uninstall the bridge configuration for root."
 
+# Capture account metadata before userdel so home directory cleanup remains possible
+USER_EXISTS=0
+USER_UID=""
+USER_HOME=""
+if PASSWD_ENTRY="$(getent passwd "$GATEWAY_USER" 2>/dev/null)" && [[ -n "$PASSWD_ENTRY" ]]; then
+    USER_EXISTS=1
+    IFS=: read -r _ _ USER_UID _ _ USER_HOME _ <<< "$PASSWD_ENTRY"
+elif [[ -d "/home/${GATEWAY_USER}" && ! -L "/home/${GATEWAY_USER}" ]]; then
+    USER_HOME="/home/${GATEWAY_USER}"
+fi
+
+is_safe_home_dir() {
+    local dir="$1"
+    [[ -n "$dir" && "$dir" == /* && ! -L "$dir" && -d "$dir" ]] || return 1
+    case "$dir" in
+        /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var)
+            return 1
+            ;;
+    esac
+    local trimmed="${dir#/}"
+    [[ "$trimmed" == */* ]] || return 1
+    if getent passwd | awk -F: -v u="$GATEWAY_USER" -v h="$dir" '$1 != u && $6 == h { found=1 } END { exit !found }'; then
+        return 1
+    fi
+    return 0
+}
+
 CONFIG_FILE="$SSHD_DROPIN_DIR/9-${GATEWAY_USER}.conf"
 BACKUP_FILE="${CONFIG_FILE}.border-backup"
 CONFIG_CHANGED=0
@@ -62,13 +89,28 @@ if [[ -e "$PENDING_FILE" ]]; then
 fi
 
 reload_sshd() {
+    local unit
     if command -v systemctl >/dev/null 2>&1; then
-        if systemctl reload sshd.service 2>/dev/null; then
-            log "Reloaded sshd.service."
-            return 0
-        fi
-        if systemctl reload ssh.service 2>/dev/null; then
-            log "Reloaded ssh.service."
+        for unit in sshd.service ssh.service; do
+            if systemctl is-active --quiet "$unit" 2>/dev/null; then
+                if systemctl reload "$unit"; then
+                    log "Reloaded ${unit}."
+                    return 0
+                fi
+            fi
+        done
+        for unit in sshd.socket ssh.socket; do
+            if systemctl is-active --quiet "$unit" 2>/dev/null; then
+                if systemctl restart "$unit"; then
+                    log "Restarted ${unit}."
+                    return 0
+                fi
+            fi
+        done
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        if rc-service sshd status >/dev/null 2>&1 && rc-service sshd reload; then
+            log "Reloaded sshd via OpenRC."
             return 0
         fi
     fi
@@ -76,6 +118,16 @@ reload_sshd() {
         if service sshd reload 2>/dev/null || service ssh reload 2>/dev/null; then
             log "Reloaded the SSH service."
             return 0
+        fi
+    fi
+    if [[ -r /run/sshd.pid ]]; then
+        local sshd_pid
+        sshd_pid="$(tr -dc '0-9' < /run/sshd.pid)"
+        if [[ -n "$sshd_pid" ]] && kill -0 "$sshd_pid" 2>/dev/null; then
+            if kill -HUP "$sshd_pid"; then
+                log "Sent SIGHUP to sshd (PID ${sshd_pid})."
+                return 0
+            fi
         fi
     fi
     warn "Could not reload the SSH daemon automatically."
@@ -150,44 +202,71 @@ if (( ${#APP_REFERENCES[@]} > 0 )); then
     info "Keeping $APP_DIR."
 elif (( CONFIG_CHANGED && RELOAD_OK == 0 )); then
     info "Keeping $APP_DIR because the running sshd may still use it."
-elif [[ -f "$APP_DIR/$APP_MARKER" ]]; then
-    if confirm "Remove the Border runtime from $APP_DIR?"; then
-        rm -rf -- "$APP_DIR"
-        log "Removed the Border runtime."
-    else
-        info "Keeping the Border runtime."
-    fi
 else
-    info "No Border-managed runtime found at $APP_DIR; leaving it untouched."
-fi
-
-if (( ${#APP_REFERENCES[@]} > 0 || RELOAD_OK == 0 )); then
-    info "Preserving $DATA_DIR and the bridge account while the SSH daemon may still use Border."
-elif [[ -L "$DATA_DIR" ]]; then
-    warn "$DATA_DIR is a symlink; refusing to remove it."
-elif [[ -d "$DATA_DIR" ]]; then
-    if confirm_no_default "Permanently delete stored hosts and data in $DATA_DIR?"; then
-        rm -rf -- "$DATA_DIR"
-        log "Removed stored Border data."
-    else
-        info "Preserved stored data in $DATA_DIR."
-    fi
-fi
-
-if (( ${#APP_REFERENCES[@]} > 0 || RELOAD_OK == 0 )); then
-    info "Keeping bridge account '$GATEWAY_USER' while the SSH daemon may still use Border."
-elif id "$GATEWAY_USER" >/dev/null 2>&1; then
-    if confirm_no_default "Delete the bridge account '$GATEWAY_USER' (its home directory and SSH keys will be kept)?"; then
-        if userdel "$GATEWAY_USER"; then
-            log "Deleted account '$GATEWAY_USER' (home directory was preserved)."
+    if [[ -f "$APP_DIR/$APP_MARKER" ]]; then
+        if confirm "Remove the Border runtime from $APP_DIR?"; then
+            rm -rf -- "$APP_DIR"
+            log "Removed the Border runtime."
         else
-            warn "Could not delete '$GATEWAY_USER' (it may have running processes)."
+            info "Keeping the Border runtime."
         fi
     else
-        info "Keeping bridge account '$GATEWAY_USER'."
+        info "No Border-managed runtime found at $APP_DIR; leaving it untouched."
     fi
+
+    shopt -s nullglob
+    APP_BACKUPS=("${APP_DIR}.backup."*)
+    shopt -u nullglob
+    if (( ${#APP_BACKUPS[@]} > 0 )); then
+        if confirm_no_default "Remove old runtime backup directories (${APP_BACKUPS[*]})?"; then
+            rm -rf -- "${APP_BACKUPS[@]}"
+            log "Removed old runtime backup directories."
+        else
+            info "Keeping old runtime backup directories."
+        fi
+    fi
+fi
+
+if (( ${#APP_REFERENCES[@]} > 0 || RELOAD_OK == 0 )); then
+    info "Preserving $DATA_DIR, bridge account, and home directory while the SSH daemon may still use Border."
 else
-    info "Bridge account '$GATEWAY_USER' does not exist."
+    if [[ -L "$DATA_DIR" ]]; then
+        warn "$DATA_DIR is a symlink; refusing to remove it."
+    elif [[ -d "$DATA_DIR" ]]; then
+        if confirm_no_default "Permanently delete stored hosts and data in $DATA_DIR?"; then
+            rm -rf -- "$DATA_DIR"
+            log "Removed stored Border data."
+        else
+            info "Preserved stored data in $DATA_DIR."
+        fi
+    fi
+
+    if (( USER_EXISTS == 1 )); then
+        if [[ -n "$USER_UID" ]] && (( USER_UID < 1000 )); then
+            warn "Account '$GATEWAY_USER' has system UID $USER_UID; refusing to delete this account."
+        elif confirm_no_default "Delete the bridge account '$GATEWAY_USER'?"; then
+            if userdel "$GATEWAY_USER"; then
+                log "Deleted account '$GATEWAY_USER'."
+            else
+                warn "Could not delete '$GATEWAY_USER' (it may have active SSH sessions or running processes)."
+            fi
+        else
+            info "Keeping bridge account '$GATEWAY_USER'."
+        fi
+    else
+        info "Bridge account '$GATEWAY_USER' does not exist."
+    fi
+
+    if is_safe_home_dir "$USER_HOME"; then
+        if confirm_no_default "Permanently delete home directory '$USER_HOME' (including .ssh keys and authorized_keys)?"; then
+            rm -rf -- "$USER_HOME"
+            log "Removed home directory '$USER_HOME'."
+        else
+            info "Preserved home directory '$USER_HOME'."
+        fi
+    elif [[ -L "$USER_HOME" ]]; then
+        warn "$USER_HOME is a symlink; refusing to remove it."
+    fi
 fi
 
 log "Uninstallation flow finished."

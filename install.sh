@@ -126,10 +126,13 @@ prepare_account() {
 prepare_ssh_directory() {
     local ssh_dir="$USER_HOME/.ssh"
     local authorized_keys="$ssh_dir/authorized_keys"
+    local user_key="$ssh_dir/id_ed25519"
+    local pub_key="${user_key}.pub"
 
     [[ ! -L "$ssh_dir" ]] || die "$ssh_dir is a symlink; refusing to change it."
     [[ ! -e "$ssh_dir" || -d "$ssh_dir" ]] || die "$ssh_dir exists but is not a directory."
     install -d -o "$GATEWAY_USER" -g "$USER_GROUP" -m 0700 "$ssh_dir"
+
     [[ ! -L "$authorized_keys" ]] || die "$authorized_keys is a symlink; refusing to change it."
     if [[ ! -e "$authorized_keys" ]]; then
         install -o "$GATEWAY_USER" -g "$USER_GROUP" -m 0600 /dev/null "$authorized_keys"
@@ -138,7 +141,30 @@ prepare_ssh_directory() {
         chown "$GATEWAY_USER:$USER_GROUP" "$authorized_keys"
         chmod 0600 "$authorized_keys"
     fi
-    log "Prepared public-key authentication file: $authorized_keys"
+    log "Prepared incoming public-key file: $authorized_keys"
+
+    [[ ! -L "$user_key" && ! -L "$pub_key" ]] || die "SSH key path in $ssh_dir is a symlink; refusing to change it."
+    if [[ ! -f "$user_key" ]]; then
+        if confirm "Generate outbound SSH keypair ($user_key) for '$GATEWAY_USER' to connect to target hosts?"; then
+            command -v ssh-keygen >/dev/null || die "ssh-keygen is not installed."
+            local host_label
+            host_label="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'border')"
+            ssh-keygen -t ed25519 -N "" -C "${GATEWAY_USER}@${host_label}" -f "$user_key" >/dev/null \
+                || die "Failed to generate SSH keypair for '$GATEWAY_USER'."
+            chown "$GATEWAY_USER:$USER_GROUP" "$user_key" "$pub_key"
+            chmod 0600 "$user_key"
+            chmod 0644 "$pub_key"
+            log "Generated outbound SSH keypair: $user_key"
+        fi
+    else
+        chown "$GATEWAY_USER:$USER_GROUP" "$user_key"
+        chmod 0600 "$user_key"
+        if [[ -f "$pub_key" ]]; then
+            chown "$GATEWAY_USER:$USER_GROUP" "$pub_key"
+            chmod 0644 "$pub_key"
+        fi
+        info "Outbound SSH key already exists: $user_key"
+    fi
 }
 
 install_runtime() {
@@ -315,13 +341,28 @@ EOF_CONFIG
 }
 
 reload_sshd() {
+    local unit
     if command -v systemctl >/dev/null 2>&1; then
-        if systemctl reload sshd.service 2>/dev/null; then
-            log "Reloaded sshd.service."
-            return 0
-        fi
-        if systemctl reload ssh.service 2>/dev/null; then
-            log "Reloaded ssh.service."
+        for unit in sshd.service ssh.service; do
+            if systemctl is-active --quiet "$unit" 2>/dev/null; then
+                if systemctl reload "$unit"; then
+                    log "Reloaded ${unit}."
+                    return 0
+                fi
+            fi
+        done
+        for unit in sshd.socket ssh.socket; do
+            if systemctl is-active --quiet "$unit" 2>/dev/null; then
+                if systemctl restart "$unit"; then
+                    log "Restarted ${unit} (new connections will use the updated sshd config)."
+                    return 0
+                fi
+            fi
+        done
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        if rc-service sshd status >/dev/null 2>&1 && rc-service sshd reload; then
+            log "Reloaded sshd via OpenRC."
             return 0
         fi
     fi
@@ -329,6 +370,16 @@ reload_sshd() {
         if service sshd reload 2>/dev/null || service ssh reload 2>/dev/null; then
             log "Reloaded the SSH service."
             return 0
+        fi
+    fi
+    if [[ -r /run/sshd.pid ]]; then
+        local sshd_pid
+        sshd_pid="$(tr -dc '0-9' < /run/sshd.pid)"
+        if [[ -n "$sshd_pid" ]] && kill -0 "$sshd_pid" 2>/dev/null; then
+            if kill -HUP "$sshd_pid"; then
+                log "Sent SIGHUP to sshd (PID ${sshd_pid})."
+                return 0
+            fi
         fi
     fi
     warn "Could not reload the SSH daemon automatically. Reload it manually (for example: systemctl reload sshd)."
@@ -356,7 +407,7 @@ else
     info "Keeping the existing runtime."
 fi
 
-if confirm "Prepare $USER_HOME/.ssh/authorized_keys with safe permissions?"; then
+if confirm "Prepare $USER_HOME/.ssh (authorized_keys and outbound keypair) with safe permissions?"; then
     prepare_ssh_directory
 else
     info "Skipped SSH key directory preparation. Add the public key manually and verify its permissions."
@@ -388,6 +439,12 @@ if (( CONFIG_UPDATED )); then
 fi
 
 log "Installation flow finished."
-printf 'Bridge user: %s\nMenu command: %s/ssh-menu.sh\nSSH drop-in: %s/9-%s.conf\nData file: %s/hosts.csv\n' \
+printf 'Bridge user:  %s\nMenu command: %s/ssh-menu.sh\nSSH drop-in:  %s/9-%s.conf\nData file:    %s/hosts.csv\n' \
     "$GATEWAY_USER" "$APP_DIR" "$SSHD_DROPIN_DIR" "$GATEWAY_USER" "$DATA_DIR"
-printf '\nAdd your public key to %s/.ssh/authorized_keys before connecting.\n' "$USER_HOME"
+
+if [[ -f "$USER_HOME/.ssh/id_ed25519.pub" ]]; then
+    printf '\nOutbound public key for %s (add to target hosts'\'' ~/.ssh/authorized_keys):\n' "$GATEWAY_USER"
+    cat -- "$USER_HOME/.ssh/id_ed25519.pub"
+fi
+
+printf '\nAdd your client public key to %s/.ssh/authorized_keys before connecting.\n' "$USER_HOME"
