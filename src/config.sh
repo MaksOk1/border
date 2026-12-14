@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 
 # Default SSH key and storage paths
-DEFAULT_KEY="/home/hopper/.ssh/id_ed25519"
+umask 077
+if [[ -z "${HOME:-}" ]]; then
+    HOME="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)"
+fi
+# Use the current account's home directory so a custom bridge user works too.
+DEFAULT_KEY="${DEFAULT_KEY:-${HOME}/.ssh/id_ed25519}"
 DATA_DIR="/var/ssh-menu"
 DATA_FILE="${DATA_DIR}/hosts.csv"
 MAX_FAVORITES=9

@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Border SSH menu installer.
+# Run from a checked-out repository as root: sudo ./install.sh
+
+readonly DEFAULT_USER="hopper"
+readonly APP_DIR="/usr/local/lib/border"
+readonly SSHD_CONFIG="/etc/ssh/sshd_config"
+readonly SSHD_DROPIN_DIR="/etc/ssh/sshd_config.d"
+readonly DATA_DIR="/var/ssh-menu"
+readonly APP_MARKER=".border-managed"
+readonly CONFIG_MARKER="# Managed by Border installer"
+readonly PENDING_DIR="/var/lib/border"
+TEMP_PATHS=()
+
+cleanup() {
+    local p
+    for p in "${TEMP_PATHS[@]}"; do
+        [[ -n "$p" && ( -e "$p" || -L "$p" ) ]] && rm -rf -- "$p"
+    done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+    SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ "$SOURCE" != /* ]] && SOURCE="$SOURCE_DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+log()  { printf '\n[+] %s\n' "$*"; }
+info() { printf '[i] %s\n' "$*"; }
+warn() { printf '[!] %s\n' "$*" >&2; }
+die()  { printf '[x] %s\n' "$*" >&2; exit 1; }
+
+confirm() {
+    local answer
+    [[ -t 0 ]] || die "This installer is interactive; run it from a terminal."
+    read -r -p "$1 [Y/n] " answer || die "Could not read confirmation."
+    [[ -z "$answer" || "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+confirm_no_default() {
+    local answer
+    [[ -t 0 ]] || die "This installer is interactive; run it from a terminal."
+    read -r -p "$1 [y/N] " answer || die "Could not read confirmation."
+    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+[[ "$EUID" -eq 0 ]] || die "Please run as root: sudo $0"
+[[ -f "$SCRIPT_DIR/ssh-menu.sh" && -d "$SCRIPT_DIR/src" ]] || die "Run this script from the Border repository; ssh-menu.sh and src/ must be present."
+
+printf '%s\n' "Border SSH menu installer" "=========================="
+read -r -p "Bridge user [${DEFAULT_USER}]: " USER_INPUT || die "Could not read bridge username."
+GATEWAY_USER="${USER_INPUT:-$DEFAULT_USER}"
+[[ "$GATEWAY_USER" =~ ^[a-z_][a-z0-9_.-]*$ ]] || die "Invalid username '$GATEWAY_USER'. Use lowercase Linux account characters only."
+(( ${#GATEWAY_USER} <= 32 )) || die "Username must be 32 characters or fewer."
+
+USER_HOME=""
+USER_GROUP=""
+load_account() {
+    local passwd_entry target_uid
+    passwd_entry="$(getent passwd "$GATEWAY_USER" || true)"
+    [[ -n "$passwd_entry" ]] || return 1
+    target_uid="$(id -u "$GATEWAY_USER")"
+    [[ "$target_uid" -ne 0 ]] || die "Using root as the bridge account is not supported; choose a dedicated unprivileged user."
+    if (( target_uid < 1000 )); then
+        confirm_no_default "Account '$GATEWAY_USER' has system UID $target_uid. Use it as the bridge account anyway?" || die "Aborted for system account '$GATEWAY_USER'."
+    fi
+    IFS=: read -r _ _ _ _ _ USER_HOME _ <<< "$passwd_entry"
+    USER_GROUP="$(id -gn "$GATEWAY_USER")"
+    [[ -n "$USER_HOME" && "$USER_HOME" == /* ]] || die "Could not determine an absolute home directory for $GATEWAY_USER."
+    [[ "$USER_HOME" != *[[:space:]]* ]] || die "The bridge user's home path contains whitespace, which is not supported by sshd ForceCommand."
+    return 0
+}
+
+set_random_password_hash() {
+    local random_password password_hash
+    command -v openssl >/dev/null || die "openssl is required to prepare a key-only SSH account safely."
+    random_password="$(openssl rand -base64 48)" || die "Could not generate a random account password."
+    password_hash="$(printf '%s' "$random_password" | openssl passwd -6 -stdin)" || die "Could not hash a random account password."
+    unset random_password
+    [[ -n "$password_hash" ]] || die "Generated an empty password hash; refusing to continue."
+    usermod --password "$password_hash" "$GATEWAY_USER" || die "Could not set the account's non-guessable password hash."
+    unset password_hash
+    log "Account password is not usable/known; SSH access will be public-key-only."
+}
+
+prepare_account() {
+    if ! getent passwd "$GATEWAY_USER" >/dev/null; then
+        confirm "Create bridge user '$GATEWAY_USER' with home directory and /bin/bash shell?" || die "A bridge account is required to continue."
+        command -v useradd >/dev/null || die "useradd is not installed."
+        command -v openssl >/dev/null || die "openssl is required to prepare a key-only SSH account safely."
+        useradd --create-home --user-group --shell /bin/bash "$GATEWAY_USER" || die "Failed to create user '$GATEWAY_USER'."
+        log "Created user '$GATEWAY_USER'."
+        set_random_password_hash
+    else
+        info "User '$GATEWAY_USER' already exists."
+    fi
+
+    load_account || die "Could not read account information for '$GATEWAY_USER'."
+
+    local current_shell password_state
+    current_shell="$(getent passwd "$GATEWAY_USER" | cut -d: -f7)"
+    if [[ ! -x "$current_shell" || "$current_shell" == */nologin || "$current_shell" == */false ]]; then
+        confirm "Set '$GATEWAY_USER' login shell to /bin/bash so sshd can run the forced menu?" || die "The current login shell cannot run the forced command."
+        usermod --shell /bin/bash "$GATEWAY_USER" || die "Failed to set the login shell."
+    fi
+
+    if [[ ! -d "$USER_HOME" ]]; then
+        confirm "Create missing home directory '$USER_HOME'?" || die "The bridge user's home directory is required."
+        install -d -o "$GATEWAY_USER" -g "$USER_GROUP" -m 0750 "$USER_HOME"
+    fi
+
+    password_state="$(passwd -S "$GATEWAY_USER" 2>/dev/null | awk '{print $2}' || true)"
+    if [[ "$password_state" == "L" || "$password_state" == "LK" ]]; then
+        confirm "The account is password-locked. Set a random unknown password hash so SSH public-key authentication can work?" || die "A locked account may be rejected by sshd even for public keys."
+        set_random_password_hash
+    fi
+}
+
+prepare_ssh_directory() {
+    local ssh_dir="$USER_HOME/.ssh"
+    local authorized_keys="$ssh_dir/authorized_keys"
+
+    [[ ! -L "$ssh_dir" ]] || die "$ssh_dir is a symlink; refusing to change it."
+    [[ ! -e "$ssh_dir" || -d "$ssh_dir" ]] || die "$ssh_dir exists but is not a directory."
+    install -d -o "$GATEWAY_USER" -g "$USER_GROUP" -m 0700 "$ssh_dir"
+    [[ ! -L "$authorized_keys" ]] || die "$authorized_keys is a symlink; refusing to change it."
+    if [[ ! -e "$authorized_keys" ]]; then
+        install -o "$GATEWAY_USER" -g "$USER_GROUP" -m 0600 /dev/null "$authorized_keys"
+    else
+        [[ -f "$authorized_keys" ]] || die "$authorized_keys exists but is not a regular file."
+        chown "$GATEWAY_USER:$USER_GROUP" "$authorized_keys"
+        chmod 0600 "$authorized_keys"
+    fi
+    log "Prepared public-key authentication file: $authorized_keys"
+}
+
+install_runtime() {
+    local stage old_dir backup_dir
+
+    if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
+        if [[ -L "$APP_DIR" || ! -f "$APP_DIR/$APP_MARKER" ]]; then
+            confirm "'$APP_DIR' already exists and is not marked as Border-managed. Back it up and replace it?" || return 1
+        fi
+    fi
+
+    install -d -o root -g root -m 0755 /usr/local/lib
+    stage="$(mktemp -d "${APP_DIR}.staging.XXXXXX")"
+    TEMP_PATHS+=("$stage")
+    cp "$SCRIPT_DIR/ssh-menu.sh" "$stage/ssh-menu.sh"
+    mkdir "$stage/src"
+    cp -a "$SCRIPT_DIR/src/." "$stage/src/"
+
+    # The bridge account can execute/read the program but cannot alter it.
+    chown -R root:root "$stage"
+    chmod 0755 "$stage" "$stage/src" "$stage/ssh-menu.sh"
+    find "$stage/src" -type d -exec chmod 0755 {} +
+    find "$stage/src" -type f -exec chmod 0644 {} +
+    printf '%s\n' "Managed by Border installer; do not edit this directory directly." > "$stage/$APP_MARKER"
+    chmod 0644 "$stage/$APP_MARKER"
+
+    old_dir=""
+    if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
+        old_dir="${APP_DIR}.previous.$$"
+        mv -- "$APP_DIR" "$old_dir"
+    fi
+
+    if ! mv -- "$stage" "$APP_DIR"; then
+        [[ -n "$old_dir" && -e "$old_dir" ]] && mv -- "$old_dir" "$APP_DIR"
+        rm -rf -- "$stage"
+        return 1
+    fi
+
+    if [[ -n "$old_dir" && -e "$old_dir" ]]; then
+        if [[ ! -L "$old_dir" && -f "$old_dir/$APP_MARKER" ]]; then
+            rm -rf -- "$old_dir"
+        else
+            backup_dir="${APP_DIR}.backup.$(date +%Y%m%d%H%M%S)"
+            mv -- "$old_dir" "$backup_dir"
+            info "Previous unmanaged directory was preserved at $backup_dir"
+        fi
+    fi
+
+    log "Installed/updated runtime in $APP_DIR (root-owned, executable, and read-only to the bridge user)."
+}
+
+prepare_data_dir() {
+    [[ ! -L "$DATA_DIR" ]] || die "$DATA_DIR is a symlink; refusing to change it."
+    [[ ! -e "$DATA_DIR" || -d "$DATA_DIR" ]] || die "$DATA_DIR exists but is not a directory."
+    install -d -o "$GATEWAY_USER" -g "$USER_GROUP" -m 0700 "$DATA_DIR"
+    if [[ -e "$DATA_DIR/hosts.csv" || -L "$DATA_DIR/hosts.csv" ]]; then
+        [[ ! -L "$DATA_DIR/hosts.csv" ]] || die "$DATA_DIR/hosts.csv is a symlink; refusing to change it."
+        [[ -f "$DATA_DIR/hosts.csv" ]] || die "$DATA_DIR/hosts.csv exists but is not a regular file."
+        chown "$GATEWAY_USER:$USER_GROUP" "$DATA_DIR/hosts.csv"
+        chmod 0600 "$DATA_DIR/hosts.csv"
+    fi
+    log "Data directory is writable only by $GATEWAY_USER: $DATA_DIR"
+}
+
+sshd_effective_config_is_correct() {
+    local effective directive
+    local context="user=${GATEWAY_USER},host=localhost,addr=127.0.0.1"
+    if ! effective="$("$SSHD_BIN" -T -f "$SSHD_CONFIG" -C "$context" 2>&1)"; then
+        warn "Could not evaluate the effective sshd configuration:"
+        warn "$effective"
+        return 1
+    fi
+    for directive in \
+        "forcecommand ${APP_DIR}/ssh-menu.sh" \
+        "pubkeyauthentication yes" \
+        "authenticationmethods publickey" \
+        "passwordauthentication no" \
+        "permittty yes" \
+        "allowtcpforwarding no" \
+        "allowstreamlocalforwarding no" \
+        "x11forwarding no" \
+        "allowagentforwarding no" \
+        "permittunnel no" \
+        "permituserrc no" \
+        "permituserenvironment no"; do
+        if ! grep -Fqx -- "$directive" <<< "$effective"; then
+            warn "sshd does not apply the expected setting: $directive"
+            warn "Check that $SSHD_CONFIG includes $SSHD_DROPIN_DIR/*.conf before any Match block."
+            return 1
+        fi
+    done
+    return 0
+}
+
+install_sshd_config() {
+    local config_file backup_file temp_file snapshot had_config=0 effective_ok=0 backup_created=0
+
+    [[ -f "$SSHD_CONFIG" ]] || { warn "$SSHD_CONFIG not found; cannot configure OpenSSH."; return 1; }
+    SSHD_BIN="$(command -v sshd || true)"
+    [[ -n "$SSHD_BIN" ]] || { warn "sshd is not installed or not in PATH."; return 1; }
+
+    if [[ ! -d "$SSHD_DROPIN_DIR" ]]; then
+        confirm "Create OpenSSH drop-in directory '$SSHD_DROPIN_DIR'?" || return 1
+        install -d -o root -g root -m 0755 "$SSHD_DROPIN_DIR"
+    fi
+
+    config_file="$SSHD_DROPIN_DIR/9-${GATEWAY_USER}.conf"
+    backup_file="${config_file}.border-backup"
+
+    [[ ! -L "$config_file" && ! -L "$backup_file" ]] || { warn "Refusing to follow a symlink at the managed SSH config or backup path."; return 1; }
+
+    if [[ -e "$config_file" ]] && ! grep -Fq "$CONFIG_MARKER" "$config_file"; then
+        confirm "'$config_file' already exists and is not Border-managed. Back it up and replace it?" || return 1
+        if [[ -e "$backup_file" ]]; then
+            warn "A backup already exists at $backup_file; refusing to overwrite it. Move that backup first."
+            return 1
+        fi
+        cp -a -- "$config_file" "$backup_file"
+        backup_created=1
+        info "Original SSH configuration backed up to $backup_file"
+    fi
+
+    snapshot="$(mktemp)"
+    temp_file="$(mktemp "$SSHD_DROPIN_DIR/.9-${GATEWAY_USER}.XXXXXX")"
+    TEMP_PATHS+=("$snapshot" "$temp_file")
+    if [[ -e "$config_file" ]]; then
+        cp -a -- "$config_file" "$snapshot"
+        had_config=1
+    fi
+
+    cat > "$temp_file" <<EOF_CONFIG
+${CONFIG_MARKER}; local changes will be replaced by install.sh.
+Match User ${GATEWAY_USER}
+    ForceCommand ${APP_DIR}/ssh-menu.sh
+    PubkeyAuthentication yes
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    PermitTTY yes
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding no
+    X11Forwarding no
+    AllowAgentForwarding no
+    PermitTunnel no
+    PermitUserRC no
+    PermitUserEnvironment no
+Match all
+EOF_CONFIG
+    chown root:root "$temp_file"
+    chmod 0644 "$temp_file"
+    mv -f -- "$temp_file" "$config_file"
+
+    if ! "$SSHD_BIN" -t -f "$SSHD_CONFIG"; then
+        warn "sshd configuration validation failed; restoring the previous drop-in."
+    elif sshd_effective_config_is_correct; then
+        effective_ok=1
+    else
+        warn "The drop-in was not included/applied; restoring the previous drop-in."
+    fi
+
+    if (( effective_ok == 0 )); then
+        if (( had_config == 1 )); then
+            cp -a -- "$snapshot" "$config_file"
+        else
+            rm -f -- "$config_file"
+        fi
+        rm -f -- "$snapshot"
+        (( backup_created == 0 )) || rm -f -- "$backup_file"
+        return 1
+    fi
+
+    rm -f -- "$snapshot"
+    CONFIG_UPDATED=1
+    log "Validated OpenSSH drop-in: $config_file"
+}
+
+reload_sshd() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl reload sshd.service 2>/dev/null; then
+            log "Reloaded sshd.service."
+            return 0
+        fi
+        if systemctl reload ssh.service 2>/dev/null; then
+            log "Reloaded ssh.service."
+            return 0
+        fi
+    fi
+    if command -v service >/dev/null 2>&1; then
+        if service sshd reload 2>/dev/null || service ssh reload 2>/dev/null; then
+            log "Reloaded the SSH service."
+            return 0
+        fi
+    fi
+    warn "Could not reload the SSH daemon automatically. Reload it manually (for example: systemctl reload sshd)."
+    return 1
+}
+
+CONFIG_UPDATED=0
+SSHD_BIN=""
+
+if confirm "Prepare bridge account '$GATEWAY_USER' (create it if missing and ensure it can run commands)?"; then
+    prepare_account
+else
+    load_account || die "User '$GATEWAY_USER' does not exist; cannot continue without the account."
+    current_shell="$(getent passwd "$GATEWAY_USER" | cut -d: -f7)"
+    [[ -x "$current_shell" && "$current_shell" != */nologin && "$current_shell" != */false ]] || die "The login shell '$current_shell' cannot execute ForceCommand. Re-run and allow the installer to change it to /bin/bash."
+    password_state="$(passwd -S "$GATEWAY_USER" 2>/dev/null | awk '{print $2}' || true)"
+    [[ "$password_state" != "L" && "$password_state" != "LK" ]] || die "The account is password-locked and may be denied even for public-key SSH. Re-run and allow account preparation."
+    info "Using existing account without changing its shell/home."
+fi
+
+if confirm "Copy/update the full Border runtime to $APP_DIR and set safe execution permissions?"; then
+    install_runtime || die "Runtime installation failed."
+else
+    [[ -x "$APP_DIR/ssh-menu.sh" && -f "$APP_DIR/$APP_MARKER" ]] || die "No managed runtime is installed at $APP_DIR."
+    info "Keeping the existing runtime."
+fi
+
+if confirm "Prepare $USER_HOME/.ssh/authorized_keys with safe permissions?"; then
+    prepare_ssh_directory
+else
+    info "Skipped SSH key directory preparation. Add the public key manually and verify its permissions."
+fi
+
+if confirm "Prepare $DATA_DIR and grant ownership to '$GATEWAY_USER'?"; then
+    prepare_data_dir
+else
+    info "Skipped data-directory ownership setup. The menu may not be able to save changes until this is fixed."
+fi
+
+if confirm "Install/update the sshd ForceCommand drop-in for '$GATEWAY_USER'?"; then
+    install_sshd_config || warn "SSH drop-in was not installed. Review the message above; no daemon reload was attempted."
+else
+    info "Skipped sshd configuration."
+fi
+
+if (( CONFIG_UPDATED )); then
+    if confirm "Reload the SSH daemon now?"; then
+        if reload_sshd; then
+            rm -f -- "${PENDING_DIR}/ssh-reload-pending-${GATEWAY_USER}"
+            rmdir --ignore-fail-on-non-empty -- "$PENDING_DIR" 2>/dev/null || true
+        else
+            warn "The configuration is installed and validated, but the running daemon was not reloaded."
+        fi
+    else
+        warn "The running daemon has not been reloaded. Apply it manually when ready."
+    fi
+fi
+
+log "Installation flow finished."
+printf 'Bridge user: %s\nMenu command: %s/ssh-menu.sh\nSSH drop-in: %s/9-%s.conf\nData file: %s/hosts.csv\n' \
+    "$GATEWAY_USER" "$APP_DIR" "$SSHD_DROPIN_DIR" "$GATEWAY_USER" "$DATA_DIR"
+printf '\nAdd your public key to %s/.ssh/authorized_keys before connecting.\n' "$USER_HOME"
