@@ -194,6 +194,29 @@ prepare_ssh_directory() {
     fi
 }
 
+write_version_metadata() {
+    local target_dir="$1"
+    local branch="" version="" commit="" remote_url=""
+
+    if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        branch="$(git -C "$SCRIPT_DIR" symbolic-ref --short -q HEAD 2>/dev/null || printf 'detached')"
+        commit="$(git -C "$SCRIPT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
+        version="$(git -C "$SCRIPT_DIR" describe --tags --exact-match HEAD 2>/dev/null \
+            || git -C "$SCRIPT_DIR" describe --tags --abbrev=7 HEAD 2>/dev/null \
+            || printf '%s' "$commit")"
+        remote_url="$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null || true)"
+    fi
+
+    cat > "$target_dir/.border-version" <<EOF_VER
+BORDER_BRANCH=${branch:-unknown}
+BORDER_VERSION=${version:-dev}
+BORDER_COMMIT=${commit}
+BORDER_REMOTE=${remote_url}
+EOF_VER
+    chmod 0644 "$target_dir/.border-version"
+}
+
+
 install_runtime() {
     local stage old_dir backup_dir
 
@@ -217,6 +240,8 @@ install_runtime() {
     find "$stage/src" -type f -exec chmod 0644 {} +
     printf '%s\n' "Managed by Border installer; do not edit this directory directly." > "$stage/$APP_MARKER"
     chmod 0644 "$stage/$APP_MARKER"
+
+    write_version_metadata "$stage"
 
     old_dir=""
     if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then

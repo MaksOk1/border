@@ -130,20 +130,52 @@ build_bottom_hint_lines() {
     _flush_hint_row
 }
 
-# Render bottom bar with bordered info row and full-width justified hint rows
+# Render bottom bar with bordered info row (left info + right branch/version) and justified hint rows
 render_bottom_bar() {
     local cols="$1"
     local info_text="$2"
     shift 2
 
+    refresh_update_badge
     build_bottom_hint_lines "$cols" "$@"
 
     local sep
     printf -v sep '%*s' "$cols" ''
     sep="${sep// /─}"
 
+    # Strip ANSI escape sequences to measure visible length accurately
+    local plain_info
+    plain_info="$(printf '%b' "$info_text" | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g')"
+
+    local right_plain="${BORDER_BRANCH} ${BORDER_VERSION}"
+    local right_styled="${C_DIM}${BORDER_BRANCH}${C_RESET} ${C_CYAN}${BORDER_VERSION}${C_RESET}"
+    if [[ -n "$BORDER_UPDATE_BADGE" ]]; then
+        right_plain+=" ${BORDER_UPDATE_BADGE}"
+        right_styled+=" ${C_YELLOW}${BORDER_UPDATE_BADGE}${C_RESET}"
+    fi
+
+    # Left prefix " ℹ " takes 3 visible columns, right margin takes 1 column
+    local left_vis=$((3 + ${#plain_info}))
+    local right_vis=${#right_plain}
+    local inner_max=$((cols - 1))
+    local composed_info=""
+
+    if (( left_vis + 2 + right_vis <= inner_max )); then
+        local pad_len=$((inner_max - left_vis - right_vis))
+        local pad_str
+        printf -v pad_str '%*s' "$pad_len" ''
+        composed_info=" ${C_CYAN}ℹ${C_RESET} ${info_text}${pad_str}${right_styled}"
+    elif (( 3 + right_vis + 6 <= inner_max )); then
+        # Narrow terminal (e.g., mobile portrait): truncate left text so version badge still fits
+        local max_left=$((inner_max - right_vis - 5))
+        local short_info="${plain_info:0:max_left}…"
+        composed_info=" ${C_CYAN}ℹ${C_RESET} ${C_DIM}${short_info}${C_RESET}  ${right_styled}"
+    else
+        composed_info=" ${C_CYAN}ℹ${C_RESET} ${info_text}"
+    fi
+
     print_line "${C_DIM}${sep}${C_RESET}"
-    print_line " ${C_CYAN}ℹ${C_RESET} ${info_text}"
+    print_line "${composed_info}"
     print_line "${C_DIM}${sep}${C_RESET}"
 
     local n=${#bottom_hint_lines[@]}
