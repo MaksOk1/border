@@ -383,6 +383,24 @@ sshd_effective_config_is_correct() {
     return 0
 }
 
+ensure_sshd_privsep_dir() {
+    local privsep_dir
+    for privsep_dir in /run/sshd /var/run/sshd; do
+        if [[ -d "$privsep_dir" ]]; then
+            return 0
+        fi
+    done
+
+    if command -v systemd-tmpfiles >/dev/null 2>&1 && [[ -f /usr/lib/tmpfiles.d/sshd.conf ]]; then
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/sshd.conf 2>/dev/null || true
+    fi
+
+    if [[ ! -d /run/sshd && ! -L /run/sshd ]]; then
+        install -d -o root -g root -m 0755 /run/sshd
+        info "Created OpenSSH privilege separation directory: /run/sshd"
+    fi
+}
+
 install_sshd_config() {
     local config_file backup_file temp_file snapshot had_config=0 effective_ok=0 backup_created=0
 
@@ -445,6 +463,8 @@ EOF_CONFIG
     chown root:root "$temp_file"
     chmod 0644 "$temp_file"
     mv -f -- "$temp_file" "$config_file"
+
+    ensure_sshd_privsep_dir
 
     if ! "$SSHD_BIN" -t -f "$SSHD_CONFIG"; then
         warn "sshd configuration validation failed; restoring the previous drop-in."
