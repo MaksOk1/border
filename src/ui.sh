@@ -162,26 +162,62 @@ render_bottom_bar() {
 # Inline confirmation prompt rendered inside the bottom bar
 prompt_bottom_confirm() {
     local question="$1"
-    update_term_size
-
     local -a confirm_hints=("Y / Enter|Confirm" "N / Esc|Cancel")
-    build_bottom_hint_lines "$TERM_COLS" "${confirm_hints[@]}"
-    local confirm_rows=$((3 + ${#bottom_hint_lines[@]}))
-    local clear_rows=$LAST_BOTTOM_ROWS
-    (( confirm_rows > clear_rows )) && clear_rows=$confirm_rows
+    local prev_rows=0 prev_cols=0
+    local key seq got_key rc idle_ticks
 
-    printf '\e[?7l'
-    tput cup $((TERM_ROWS - clear_rows)) 0
-    local i
-    for ((i = confirm_rows; i < clear_rows; i++)); do
-        print_line ""
-    done
-    render_bottom_bar "$TERM_COLS" "${C_YELLOW}${question}${C_RESET}" "${confirm_hints[@]}"
-    printf '\e[?7h'
-
-    local key seq
     while true; do
-        IFS= read -rsn1 key
+        update_term_size
+        if (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )); then
+            build_bottom_hint_lines "$TERM_COLS" "${confirm_hints[@]}"
+            local confirm_rows=$((3 + ${#bottom_hint_lines[@]}))
+            local clear_rows=$LAST_BOTTOM_ROWS
+            (( confirm_rows > clear_rows )) && clear_rows=$confirm_rows
+
+            printf '\e[?7l'
+            if (( prev_rows > 0 )); then
+                local clear_top=$((prev_rows - clear_rows))
+                (( clear_top >= TERM_ROWS )) && clear_top=$((TERM_ROWS - 1))
+                (( clear_top < 0 )) && clear_top=0
+                tput cup "$clear_top" 0
+                printf '\e[J'
+            fi
+
+            tput cup $((TERM_ROWS - clear_rows)) 0
+            local i
+            for ((i = confirm_rows; i < clear_rows; i++)); do
+                print_line ""
+            done
+            render_bottom_bar "$TERM_COLS" "${C_YELLOW}${question}${C_RESET}" "${confirm_hints[@]}"
+            printf '\e[?7h'
+
+            prev_rows=$TERM_ROWS
+            prev_cols=$TERM_COLS
+        fi
+
+        got_key=0
+        idle_ticks=0
+        while true; do
+            if (( WINCH_DIRTY )); then
+                WINCH_DIRTY=0
+                update_term_size
+                (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )) && break
+            fi
+            if IFS= read -rsn1 -t 0.1 key; then
+                got_key=1
+                break
+            else
+                rc=$?
+                (( rc == 1 )) && return 1
+            fi
+            if (( ++idle_ticks >= 5 )); then
+                idle_ticks=0
+                update_term_size
+                (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )) && break
+            fi
+        done
+        (( got_key == 0 )) && continue
+
         if [[ "$key" == $'\x1b' ]]; then
             read -rsn4 -t 0.05 seq
             return 1
@@ -205,6 +241,7 @@ prompt_input() {
     local view_start=0
     local key seq c1 cn
     local prev_rows=0 prev_cols=0
+    local got_key rc idle_ticks
     local -a input_hints=("Enter|Confirm" "←/→|Move Cursor" "Esc|Back")
 
     while true; do
@@ -216,11 +253,10 @@ prompt_input() {
         tput civis
 
         if (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )); then
-            local r
-            for ((r = row + 1; r < TERM_ROWS - bottom_rows; r++)); do
-                tput cup "$r" 0
-                printf '\e[K'
-            done
+            if (( prev_rows > 0 )); then
+                tput cup "$row" 0
+                printf '\e[J'
+            fi
             prev_rows=$TERM_ROWS
             prev_cols=$TERM_COLS
         fi
@@ -248,7 +284,28 @@ prompt_input() {
         printf '\e[?7h'
         tput cnorm
 
-        IFS= read -rsn1 key
+        got_key=0
+        idle_ticks=0
+        while true; do
+            if (( WINCH_DIRTY )); then
+                WINCH_DIRTY=0
+                update_term_size
+                (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )) && break
+            fi
+            if IFS= read -rsn1 -t 0.1 key; then
+                got_key=1
+                break
+            else
+                rc=$?
+                (( rc == 1 )) && return 1
+            fi
+            if (( ++idle_ticks >= 5 )); then
+                idle_ticks=0
+                update_term_size
+                (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )) && break
+            fi
+        done
+        (( got_key == 0 )) && continue
 
         if [[ "$key" == $'\x1b' ]]; then
             seq=""
@@ -329,6 +386,7 @@ run_menu() {
     local scroll_offset=0
     local key seq rows cols avail_rows total_disp bottom_rows
     local prev_rows=0 prev_cols=0
+    local got_key rc idle_ticks
 
     clear
     tput civis
@@ -431,8 +489,30 @@ run_menu() {
         render_bottom_bar "$cols" "$info_line" "${mode_hints[@]}"
         printf '\e[?7h'
 
-        # Read user input
-        IFS= read -rsn1 key
+        # Wait for key press or terminal resize while idle
+        got_key=0
+        idle_ticks=0
+        while true; do
+            if (( WINCH_DIRTY )); then
+                WINCH_DIRTY=0
+                update_term_size
+                (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )) && break
+            fi
+            if IFS= read -rsn1 -t 0.1 key; then
+                got_key=1
+                break
+            else
+                rc=$?
+                (( rc == 1 )) && exit 0
+            fi
+            if (( ++idle_ticks >= 5 )); then
+                idle_ticks=0
+                update_term_size
+                (( TERM_ROWS != prev_rows || TERM_COLS != prev_cols )) && break
+            fi
+        done
+        (( got_key == 0 )) && continue
+
         STATUS_MSG=""
 
         if [[ "$key" == $'\x1b' ]]; then

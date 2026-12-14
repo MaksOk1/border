@@ -11,6 +11,7 @@ STATUS_MSG=""
 TMP_FILE=""
 TERM_ROWS=24
 TERM_COLS=80
+WINCH_DIRTY=0
 
 # ANSI styling
 C_RESET=$'\e[0m'
@@ -29,7 +30,7 @@ cleanup() {
 }
 trap 'cleanup' EXIT
 trap 'cleanup; echo; exit 0' INT TERM
-trap 'update_term_size' WINCH
+trap 'WINCH_DIRTY=1' WINCH
 
 # Trim whitespace in-place via nameref without spawning subshells
 trim_var() {
